@@ -167,6 +167,13 @@ class Task(Generic[DataT, StateT, ConfigT]):
         """Live-only process environment; unlike TaskData, it is not traced."""
         return {}
 
+    def runtime_user(self) -> str | int | None:
+        """Who the harness and its tool servers exec as, on a runtime that can choose
+        (`Runtime.with_user`); None is the runtime's default identity. `setup` has
+        already run as the default, so a task that boots services there can hand the
+        agent a lesser user here."""
+        return None
+
     async def setup(self, trace: Trace, runtime: Runtime) -> None:
         return None
 

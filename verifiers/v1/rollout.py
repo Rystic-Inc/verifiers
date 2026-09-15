@@ -232,11 +232,16 @@ class Rollout:
                 asyncio.timeout_at(setup_deadline),
             ):
                 await invoke(self.task.setup, {"trace": self.trace, "runtime": runtime})
+                # Setup ran as the runtime's default identity. The harness, its tool
+                # servers and its session get the identity the task names — a view; the
+                # task's own hooks, artifact collection and scoring keep the runtime.
+                user = self.task.runtime_user()
+                agent_runtime = runtime if user is None else runtime.with_user(user)
             async with (
                 boundary(HarnessError, "harness setup"),
                 asyncio.timeout_at(setup_deadline),
             ):
-                await self.harness.setup(runtime)
+                await self.harness.setup(agent_runtime)
             async with boundary(ToolsetError, "building tool servers"):
                 toolsets = self.task.toolsets(self.task.config)
             # `base_url` is the interception server's reachable URL for this rollout.
@@ -261,7 +266,7 @@ class Rollout:
             self._urls = await self._stack.enter_async_context(
                 serve_tools(
                     toolsets,
-                    runtime,
+                    agent_runtime,
                     shared=self._shared_tools,
                     state_secret=state_secret,
                     state_route=self.trace.id,
@@ -325,7 +330,7 @@ class Rollout:
                     self._harness_session = await self.harness.session(
                         self.ctx,
                         self.trace,
-                        runtime,
+                        agent_runtime,
                         self._endpoint,
                         self._secret,
                         self._urls,

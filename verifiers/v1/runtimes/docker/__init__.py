@@ -176,6 +176,8 @@ control.sendmsg([b"listener"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.arr
 
 
 class DockerRuntime(Runtime):
+    supports_exec_user = True
+
     def __init__(self, config: DockerConfig, name: str | None = None) -> None:
         super().__init__(name)
         self.config = config
@@ -417,11 +419,21 @@ class DockerRuntime(Runtime):
             await self._proxy.stop()
         await super().teardown()
 
+    def _user_args(self) -> list[str]:
+        """`docker exec --user` for a view with its own identity; the image's USER otherwise."""
+        return ["--user", self.user] if self.user else []
+
     async def run(self, argv: list[str], env: dict[str, str]) -> ProgramResult:
         env = {**self.process_env(env), **(self._proxy_env() if self._cut else {})}
         env_args = [arg for k, v in env.items() for arg in ("--env", f"{k}={v}")]
         return await docker(
-            "exec", *env_args, "--workdir", self.config.workdir, self._container, *argv
+            "exec",
+            *self._user_args(),
+            *env_args,
+            "--workdir",
+            self.config.workdir,
+            self._container,
+            *argv,
         )
 
     async def open_process(
@@ -447,6 +459,7 @@ class DockerRuntime(Runtime):
             "docker",
             "exec",
             "-i",
+            *self._user_args(),
             *env_args,
             "--workdir",
             self.config.workdir,
@@ -495,6 +508,7 @@ class DockerRuntime(Runtime):
         run = await docker(
             "exec",
             "--detach",
+            *self._user_args(),
             *env_args,
             "--workdir",
             self.config.workdir,
@@ -511,6 +525,7 @@ class DockerRuntime(Runtime):
         proc = await asyncio.create_subprocess_exec(
             "docker",
             "exec",
+            *self._user_args(),
             "--workdir",
             self.config.workdir,
             self._container,
@@ -540,6 +555,7 @@ class DockerRuntime(Runtime):
             "docker",
             "exec",
             "-i",
+            *self._user_args(),
             "--workdir",
             self.config.workdir,
             self._container,

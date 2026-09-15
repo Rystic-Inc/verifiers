@@ -130,7 +130,11 @@ class BaseRuntimeInfo(BaseConfig):
 
 
 class Runtime(ABC):
-    __slots__ = ("env",)
+    __slots__ = ("env", "user")
+
+    supports_exec_user: ClassVar[bool] = False
+    """Whether `user` changes who processes exec as. A runtime without a per-exec identity
+    (the host subprocess, remote sandboxes) runs everything as its default one."""
 
     is_local: ClassVar[bool] = True
     """Whether this runtime exchanges host-local URLs without a public tunnel. True for
@@ -153,6 +157,11 @@ class Runtime(ABC):
         # Per-run task values live on the runtime rather than its serializable config/info.
         # Explicit process values (model credentials, proxy settings, etc.) override these.
         self.env: dict[str, str] = {}
+        self.user: str | None = None
+        """Who `run` / `open_process` / `run_background` / `read` / `write` exec as, on a
+        runtime that `supports_exec_user`; None is the runtime's default identity (a
+        container image's USER). Per-run like `env`: a task's `setup` runs as the default
+        and may then hand the harness a lesser user (`Task.runtime_user`)."""
         self._uv_interpreters: dict[str, str] = {}
         self._uv_script_locks: dict[str, asyncio.Lock] = {}
         self._mcp_sources: set[str] = set()
@@ -201,13 +210,30 @@ class Runtime(ABC):
         """Combine the task's runtime-wide environment with one process's values."""
         return {**self.env, **env}
 
+    def _view(self, **slots: object) -> "Runtime":
+        """Share this physical runtime through a view that differs only in `slots`."""
+        runtime = copy.copy(self)
+        # `env` and `user` are slotted, so every other runtime field stays physical and shared.
+        runtime.__dict__ = self.__dict__
+        for name, value in slots.items():
+            setattr(runtime, name, value)
+        return runtime
+
     def with_env(self, env: dict[str, str]) -> "Runtime":
         """Share this physical runtime through a view with its own process environment."""
-        runtime = copy.copy(self)
-        # `env` is slotted, so every other runtime field stays physical and shared.
-        runtime.__dict__ = self.__dict__
-        runtime.env = dict(env)
-        return runtime
+        return self._view(env=dict(env))
+
+    def with_user(self, user: str | int | None) -> "Runtime":
+        """Share this physical runtime through a view whose processes exec as `user`
+        (a name or uid); None restores the runtime's default identity. A runtime
+        without a per-exec identity refuses: running a task's chosen user as the
+        default one would silently drop whatever boundary the task drew with it."""
+        if user is not None and not self.supports_exec_user:
+            raise ValueError(
+                f"{self.type} runtime cannot exec as {user!r}: it has no per-process "
+                "identity (only the docker runtime does)"
+            )
+        return self._view(user=None if user is None else str(user))
 
     async def alive(self) -> bool:
         """Whether the box still executes anything. Not every runtime raises when

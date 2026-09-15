@@ -157,6 +157,12 @@ class HarborData(TaskData):
     verifier: VerifierConfig | None = None
     """The verifier's own box, when `[verifier].environment_mode` asks for one. None
     grades in the agent's box."""
+    agent_user: str | None = None
+    """`[agent].user`: who the harness runs as. None is the image's USER — which is also
+    who `setup` (environment upload, healthcheck) always runs as, so a task can boot
+    its services there and hand the agent a lesser identity."""
+    verifier_user: str | None = None
+    """`[verifier].user`: who `tests/test.sh` runs as; None is the image's USER."""
 
 
 class HarborTask(Task[HarborData]):
@@ -166,6 +172,9 @@ class HarborTask(Task[HarborData]):
 
     def runtime_env(self) -> dict[str, str]:
         return resolve_env(self.data.env)
+
+    def runtime_user(self) -> str | None:
+        return self.data.agent_user
 
     async def setup(self, runtime: Runtime) -> None:
         if self.data.upload_environment:
@@ -231,6 +240,9 @@ class HarborTask(Task[HarborData]):
         output is observability, here it is a grading input, and a silently absent file
         makes the verifier score a stale state instead of failing loudly.
         """
+        # Hooks and collection run as the image's USER, whatever the agent ran as: a hook
+        # snapshots state the agent may not own, and collection must see every file.
+        runtime = runtime.with_user(None)
         for hook in self.data.collect:
             try:
                 result = await asyncio.wait_for(
@@ -266,6 +278,9 @@ class HarborTask(Task[HarborData]):
         the agent or shipped in the image — must be gone before `test.sh` runs, so a
         removal that fails must not fall through to reading it.
         """
+        # Staging is trusted: it runs as the image's USER even when the agent did not,
+        # so /tests can be replaced whoever wrote there.
+        runtime = runtime.with_user(None)
         # Harbor's dedicated verifier image owns the complete test suite and its
         # dependencies. Mixing it with packaged tests can retain obsolete helpers.
         stage = "test -f /tests/test.sh"
@@ -306,10 +321,13 @@ class HarborTask(Task[HarborData]):
         self, runtime: Runtime, trace: Trace
     ) -> float | dict[str, float]:
         # By absolute path, in the runtime's configured workdir: Harbor execs the
-        # script the same way, and scripts do grade the agent's work at `$PWD`.
-        await runtime.run(
+        # script the same way, and scripts do grade the agent's work at `$PWD`. As
+        # `[verifier].user` when set, else the image's USER — never the agent's identity
+        # by accident. The reward is read back as the image's USER.
+        await runtime.with_user(self.data.verifier_user).run(
             ["bash", "/tests/test.sh"], resolve_env(self.data.verifier_env)
         )
+        runtime = runtime.with_user(None)
         scores = await self.read_reward_json(runtime)
         if scores is not None:
             if isinstance(scores, dict) and "reward" in scores:
@@ -371,6 +389,9 @@ def verifier_box_data(data: HarborData) -> HarborData:
             "healthcheck": verifier.healthcheck,
             "network_allow": list(verifier.network_allow),
             "network_block": [],
+            # The identities are the agent image's; a verifier box is not that box.
+            "agent_user": None,
+            "verifier_user": None,
         }
     )
 
@@ -592,6 +613,10 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         artifacts=artifacts,
         collect=hooks,
         verifier=verifier,
+        agent_user=None if parsed.agent.user is None else str(parsed.agent.user),
+        verifier_user=(
+            None if parsed.verifier.user is None else str(parsed.verifier.user)
+        ),
     )
 
 
@@ -613,9 +638,6 @@ def parse_verifier_extras(
     )
 
     verifier = parsed.verifier
-    if verifier.user is not None:
-        raise ValueError(f"{task_dir.name}: [verifier].user is not supported")
-
     artifacts: list[Artifact] = []
     for entry in normalize_artifact_entries(parsed.artifacts):
         if effective_artifact_service(entry) != MAIN_SERVICE_NAME:
