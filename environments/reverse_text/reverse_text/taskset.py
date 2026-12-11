@@ -3,7 +3,7 @@
 The model is asked to reverse the prompt and wrap the answer in `<reversed_text>`
 tags; the reward is the LCS ratio between the parsed answer and the ground-truth
 reversal. A pure-trace reward (no runtime needed) — the canonical tiny RL env, and
-the starter for prime-rl training against a v1 env server.
+the starter for prime-rl training.
 """
 
 import re
@@ -49,12 +49,11 @@ class ReverseTextTaskset(vf.Taskset[ReverseTextTask, ReverseTextConfig]):
         return [
             ReverseTextTask(
                 ReverseTextData(
-                    idx=i,
                     prompt=row["prompt"],
                     system_prompt=SYSTEM,
                     answer=row["prompt"][::-1],
                 ),
                 self.config.task,
             )
-            for i, row in enumerate(rows)
+            for row in rows
         ]

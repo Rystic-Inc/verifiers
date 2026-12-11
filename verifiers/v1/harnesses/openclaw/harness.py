@@ -1,9 +1,7 @@
 """Run OpenClaw's Gateway-backed ACP agent against interception."""
 
-import asyncio
 import json
-import logging
-import secrets
+from typing import Literal
 
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
@@ -12,8 +10,9 @@ from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
+from verifiers.v1.utils.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # OpenClaw and its bundled Node runtime exceed the small /tmp tmpfs in some VMs.
 OPENCLAW_DIR = "/var/tmp/vf-openclaw-{version}"
@@ -23,11 +22,11 @@ set -e
 if [ ! -x "$VF_OPENCLAW_BIN" ]; then
     command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null)
     curl -fsSL --proto '=https' --tlsv1.2 https://openclaw.ai/install-cli.sh \
-        | bash -s -- --prefix "$VF_OPENCLAW_DIR" --version "$VF_OPENCLAW_VERSION" --no-onboard
+        | bash -s -- --prefix "$AGENT_OPENCLAW_DIR" --version "$AGENT_OPENCLAW_VERSION" --no-onboard
 fi
-set -- $(find "$VF_OPENCLAW_DIR/tools" -type f -path '*/openclaw/dist/session-accessor.sqlite-transcript-store-*.js')
+set -- $(find "$AGENT_OPENCLAW_DIR/tools" -type f -path '*/openclaw/dist/session-accessor.sqlite-transcript-store-*.mjs')
 [ "$#" -eq 1 ] || { echo "could not locate OpenClaw's transcript sanitizer for replay patch" >&2; exit 1; }
-"$VF_OPENCLAW_DIR/tools/node/bin/node" - "$1" <<'NODE'
+"$AGENT_OPENCLAW_DIR/tools/node/bin/node" - "$1" <<'NODE'
 const fs = require("node:fs");
 const file = process.argv[2];
 const stat = fs.statSync(file);
@@ -35,12 +34,15 @@ if (stat.size > 1_000_000) {
     throw new Error("OpenClaw's transcript sanitizer exceeds the replay patch size limit");
 }
 const source = fs.readFileSync(file, "utf8");
+// The published bundle can rename the local that holds the validated reasoning item.
+const item = source.match(/(\w+)\.summary !== void 0 && !Array\.isArray\(\1\.summary\)/)?.[1];
+if (!item) throw new Error("could not locate OpenClaw's reasoning summary validation");
 const patches = [
     [
         "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;",
         "const OPAQUE_REPLAY_TOKEN_RE = /^[A-Za-z0-9+/_-]+={0,2}(?:[.][A-Za-z0-9+/_-]+={0,2})*$/;",
     ],
-    ["\t\tsummary: [],", "\t\tsummary: parsed.summary ?? [],"],
+    ['type: "reasoning",\n\t\tsummary: [],', `type: "reasoning",\n\t\tsummary: ${item}.summary ?? [],`],
 ];
 let patched = source;
 for (const [before, after] of patches) {
@@ -60,6 +62,14 @@ if (patched !== source) {
     }
 }
 NODE
+"""
+
+# OpenClaw rejects a model it cannot resolve as the primary model, which makes setting
+# it in a scratch config a check for whether its catalog knows the model.
+CATALOG_CHECK = r"""
+mkdir -p "$OPENCLAW_STATE_DIR"
+printf '{}' >"$OPENCLAW_CONFIG_PATH"
+exec "$VF_OPENCLAW_BIN" config set agents.defaults.model.primary "$VF_OPENCLAW_MODEL"
 """
 
 OPENCLAW_COMMAND = [
@@ -118,8 +128,9 @@ wait "$acp_pid"
 
 
 class OpenClawHarnessConfig(HarnessConfig):
-    version: PinnedVersion = "2026.8.1"
+    version: PinnedVersion = "2026.11.5"
     """OpenClaw release to install, pinned for reproducibility."""
+    dialect: Literal["auto"] = "auto"
     use_bundled_skill: bool = True
     """Enable OpenClaw's bundled skill catalog in addition to uploaded harness skills."""
 
@@ -130,25 +141,10 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
     SUPPORTS_SKILLS = True
 
     async def setup(self, runtime: Runtime) -> None:
-        if not hasattr(self, "_staged_skills_dir"):
-            self._staged_skills_dir = (
-                f".vf-openclaw/staged-skills-{secrets.token_hex(8)}"
-            )
-            self._skills_setup_lock = asyncio.Lock()
-        if self.config.skills:
-            async with self._skills_setup_lock:
-                # A complete tree is immutable, so concurrent setups can safely reuse it.
-                ready_path = f"{self._staged_skills_dir}/.ready"
-                ready = await runtime.run(["test", "-f", ready_path], {})
-                if ready.exit_code != 0:
-                    await remove_dir(
-                        runtime, self._staged_skills_dir, "OpenClaw skills"
-                    )
-                    await self.install_skills(runtime, self._staged_skills_dir)
-                    await runtime.write(ready_path, b"")
+        self._cataloged: dict[str, bool] = getattr(self, "_cataloged", {})
         directory = OPENCLAW_DIR.format(version=self.config.version)
         binary = OPENCLAW_BIN.format(version=self.config.version)
-        logger.info("openclaw: ensuring OpenClaw %s is installed", self.config.version)
+        logger.debug("Ensuring OpenClaw %s is installed", self.config.version)
         # Borrowed runtimes can share this cache, so one filesystem lock owns both
         # installation and the transcript adjustment.
         await ensure_installed(
@@ -158,13 +154,33 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             env={
                 **self.config.resolved_env,
                 "VF_OPENCLAW_BIN": binary,
-                "VF_OPENCLAW_DIR": directory,
-                "VF_OPENCLAW_VERSION": self.config.version,
+                "AGENT_OPENCLAW_DIR": directory,
+                "AGENT_OPENCLAW_VERSION": self.config.version,
             },
             label="OpenClaw",
             shell=("bash", "-o", "pipefail", "-c"),
         )
         await super().setup(runtime)
+
+    async def _in_catalog(self, runtime: Runtime, model: str, state_dir: str) -> bool:
+        """Whether OpenClaw's model catalog knows `model`, checked once per model."""
+        cataloged = getattr(self, "_cataloged", None)
+        if cataloged is None:
+            cataloged = self._cataloged = {}
+        if model not in cataloged:
+            check_dir = f"{state_dir}/catalog-check"
+            result = await runtime.run(
+                ["sh", "-c", CATALOG_CHECK],
+                {
+                    **self.config.resolved_env,
+                    "OPENCLAW_STATE_DIR": check_dir,
+                    "OPENCLAW_CONFIG_PATH": f"{check_dir}/openclaw.json",
+                    "VF_OPENCLAW_BIN": OPENCLAW_BIN.format(version=self.config.version),
+                    "VF_OPENCLAW_MODEL": json.dumps(model),
+                },
+            )
+            cataloged[model] = result.exit_code == 0
+        return cataloged[model]
 
     async def prepare_acp(
         self,
@@ -177,10 +193,20 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
         data: TaskData,
     ) -> ACPConfig:
         system_prompt, prompt = self.resolve_prompt(data)
-        provider, _, _ = ctx.model.partition("/")
+        provider, _, model_id = ctx.model.partition("/")
         state_dir = f".vf-openclaw/{trace.id}"
         config_path = f"{state_dir}/openclaw.json"
         skills_dir = f"{state_dir}/skills"
+        provider_config = {
+            "baseUrl": endpoint,
+            "apiKey": "${OPENCLAW_INTERCEPT_KEY}",
+            "request": {"allowPrivateNetwork": True},
+        }
+        if not await self._in_catalog(runtime, ctx.model, state_dir):
+            # Catalog models keep OpenClaw's defaults. Others need a declared model, and
+            # OpenClaw's chat completions default for them rewrites replayed turns.
+            provider_config["api"] = "openai-responses"
+            provider_config["models"] = [{"id": model_id, "name": model_id}]
         config = {
             "gateway": {
                 "mode": "local",
@@ -195,9 +221,9 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                 "defaults": {
                     "workspace": ".",
                     "skipBootstrap": True,
-                    "heartbeat": {"every": "0m"},
                     "sandbox": {"mode": "off"},
                     "model": {"primary": ctx.model},
+                    "utilityModel": "",  # Disable background recap model calls.
                 }
             },
             "tools": {
@@ -207,13 +233,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
                 "deny": self.config.disabled_tools or [],
             },
             "models": {
-                "providers": {
-                    provider: {
-                        "baseUrl": endpoint,
-                        "apiKey": "${OPENCLAW_INTERCEPT_KEY}",
-                        "request": {"allowPrivateNetwork": True},
-                    }
-                },
+                "providers": {provider: provider_config},
             },
             "mcp": {
                 "servers": {
@@ -233,14 +253,7 @@ class OpenClawHarness(ACPHarness[OpenClawHarnessConfig]):
             # OpenClaw treats an empty allowlist as all; a no-match key disables the catalog.
             config.setdefault("skills", {})["allowBundled"] = ["__none__"]
         await runtime.write(config_path, json.dumps(config).encode())
-        if self.config.skills:
-            copied = await runtime.run(
-                ["cp", "-R", self._staged_skills_dir, skills_dir], {}
-            )
-            if copied.exit_code != 0:
-                raise RuntimeError(
-                    f"failed to isolate OpenClaw skills: {copied.stderr.strip()[-500:]}"
-                )
+        await self.install_skills(runtime, skills_dir)
 
         env = {
             **self.config.resolved_env,

@@ -1,31 +1,44 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.harness import HarnessConfig
-from verifiers.v1.errors import HarnessError, SandboxError, boundary
-from verifiers.v1.runtimes import ProgramResult, Runtime
+from verifiers.v1.configs.harness import DialectName, HarnessConfig, skill_destination
+from verifiers.v1.errors import (
+    COMPACTION_FAILED_EXIT_CODE,
+    COMPACTION_FORMAT_VIOLATION_EXIT_CODE,
+    MODEL_TRANSPORT_ERROR_EXIT_CODE,
+    HarnessError,
+    InterceptionError,
+    SandboxError,
+    boundary,
+)
+from verifiers.v1.runtimes import Program, ProgramResult, Runtime
+from verifiers.v1.runtimes.base import current_program
 from verifiers.v1.task import TaskData
-from verifiers.v1.types import Messages
+from verifiers.v1.types import Message, Messages
 from verifiers.v1.utils.decorators import (
     discover_decorated,
     invoke_all,
     seed,
     unseed,
 )
+from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
     # Annotation-only: `Trace` appears in signatures only, so this module stays
     # importable below the trace record.
     from verifiers.v1.trace import Trace
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+_WARNED_SYSTEM_PROMPT: set[str] = set()
+"""Harness ids already warned about folding the system prompt: the warning is per
+config, so it fires once per process, not once per rollout."""
 
 
 ConfigT = TypeVar("ConfigT", bound=HarnessConfig)
@@ -36,6 +49,10 @@ class Harness(ABC, Generic[ConfigT]):
     """Emit `TaskData.system_prompt` separately instead of folding it into the user prompt."""
     SUPPORTS_MCP: ClassVar[bool] = False
     SUPPORTS_TOOL_INTERCEPTION: ClassVar[bool] = False
+    """Whether the program asks the rollout's `/tool` gate (handed over as
+    `tool_interception_url`) before executing each tool call, so a request hook can
+    deny a call and the model sees the policy's result in its place. Without the gate
+    a pre-execution rewrite can only end the rollout."""
     SUPPORTS_RESUME: ClassVar[bool] = False
     """Whether the default `resume()` can relaunch this harness from the
     accumulated Messages transcript."""
@@ -45,8 +62,8 @@ class Harness(ABC, Generic[ConfigT]):
     where model-directed execution changes the rules: the subprocess-on-host
     warning, the judge env's sandbox requirement."""
     SUPPORTS_SKILLS: ClassVar[bool] = False
-    """Whether the program discovers SKILL.md skills — its `setup` calls
-    `install_skills` with the program's fixed discovery location; configuring
+    """Whether the program discovers SKILL.md skills — it calls
+    `install_skills` with a run-scoped discovery location; configuring
     `skills` on a harness without support is rejected up front."""
     NEEDS_CONTAINER: ClassVar[bool] = True
     """Whether the program must run in a container runtime: True for every harness
@@ -54,8 +71,28 @@ class Harness(ABC, Generic[ConfigT]):
     leaks host state (auth, config, processes) both ways. Only the minimal
     in-house loops (`bash`, `null`) override to False."""
 
+    SUPPORTS_MEMORY_RESTORE: ClassVar[bool] = False
+    """Whether a box restored from a memory snapshot continues this harness: its
+    program runs as a job of the box that the host only waits for (`Runtime.run(...,
+    program=)`), and it reaches the host only through the endpoint it was given."""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "__init__" in cls.__dict__:
+            raise TypeError(
+                f"{cls.__name__} must not override Harness.__init__; use setup() instead"
+            )
+
     def __init__(self, config: ConfigT) -> None:
         self.config = config
+
+    def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
+        """`message` as this harness re-sends it on later requests over `dialect` (None
+        before the first intercepted request). Override only for
+        deterministic cosmetic rewrites (e.g. dropped whitespace-only text), never for
+        content changes, so a replayed turn matches the turn it came from in the trace
+        graph instead of forking it."""
+        return message
 
     def resolve_prompt(
         self, task: TaskData
@@ -76,11 +113,13 @@ class Harness(ABC, Generic[ConfigT]):
                 f"{'Messages' if prompt is not None else 'None'} prompt; set "
                 "APPENDS_SYSTEM_PROMPT to emit it as a system message."
             )
-        logger.warning(
-            "Harness %r does not support a separate system prompt; prepending "
-            "task.system_prompt to the user prompt.",
-            self.config.id,
-        )
+        if self.config.id not in _WARNED_SYSTEM_PROMPT:
+            _WARNED_SYSTEM_PROMPT.add(self.config.id)
+            logger.warning(
+                "Harness %s does not support a separate system prompt - prepending "
+                "task.system_prompt to the user prompt",
+                self.config.id,
+            )
         return None, f"{system}\n\n{prompt}"
 
     def resolve_text_prompt(self, task: TaskData) -> tuple[str | None, str | None]:
@@ -94,38 +133,71 @@ class Harness(ABC, Generic[ConfigT]):
         return system, prompt
 
     async def setup(self, runtime: Runtime) -> None:
-        """Provision this harness in `runtime` before its execution timeout starts."""
+        """Provision this harness through `runtime` before its execution timeout starts."""
 
     async def install_skills(self, runtime: Runtime, dest: str) -> None:
-        """Upload each `config.skills` folder into `runtime` at `dest/<folder name>` —
-        the program's fixed skill discovery location, which a supporting harness's
-        `setup` passes."""
-        uploads = []
-        executables = []
+        """Install `config.skills` in the program's discovery directory.
+        Runtime roots are copied in place; host skill folders are uploaded."""
         for skill in self.config.skills:
+            target_dir = skill_destination(skill, dest)
+            if isinstance(skill, dict):
+                result = await runtime.run(
+                    [
+                        "sh",
+                        "-e",
+                        "-c",
+                        r"""
+[ -d "$1" ]
+source=$(CDPATH= cd -- "$1/." && pwd -P)
+mkdir -p -- "$2"
+target=$(CDPATH= cd -- "$2/." && pwd -P)
+[ "$source" != "$target" ] || exit 0
+# A source such as "." must not copy the destination back into itself.
+exclude=$(printf '%s' "./${target#"${source%/}/"}" | sed 's/[][\\*?]/\\&/g')
+# POSIX sh returns only the extractor's status; fd 3 also reports producer failure.
+copy_failed=$(
+    exec 3>&1
+    { tar -C "$source" --exclude="$exclude" -cf - . || printf failed >&3; } |
+        tar -xpf - -C "$target"
+)
+[ -z "$copy_failed" ]
+""",
+                        "vf-skills",
+                        skill["runtime"],
+                        target_dir,
+                    ],
+                    {},
+                )
+                if result.exit_code:
+                    raise RuntimeError(
+                        f"installing runtime skills from {skill['runtime']!r} failed: {result.stderr}"
+                    )
+                continue
             # Resolve so `.`/`..` entries get their real folder name (and can't
             # place files outside `dest`).
             skill = skill.resolve()
             if not skill.is_dir():
                 raise ValueError(f"skill {str(skill)!r} is not a folder")
+            uploads = []
+            executables = []
             for file in skill.rglob("*"):
                 if not file.is_file():
                     continue
-                target = f"{dest}/{skill.name}/{file.relative_to(skill).as_posix()}"
+                target = f"{target_dir}/{file.relative_to(skill).as_posix()}"
                 uploads.append((target, file.read_bytes()))
                 if os.access(file, os.X_OK):
                     executables.append(target)
-        # Settle every upload before returning or surfacing an error.
-        results = await asyncio.gather(
-            *(runtime.write(target, data) for target, data in uploads),
-            return_exceptions=True,
-        )
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
-        if executables:
-            # `write` moves bytes, not modes; restore the execute bits scripts need.
-            await runtime.run(["chmod", "+x", *executables], {})
+            # Finish this source before the next one overwrites matching files.
+            results = await asyncio.gather(
+                *(runtime.write(target, data) for target, data in uploads),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            if executables:
+                # `write` moves bytes, not modes; restore the execute bits scripts need.
+                await runtime.run(["chmod", "+x", *executables], {})
 
     async def _check_result(
         self, trace: Trace, runtime: Runtime, result: ProgramResult
@@ -134,12 +206,23 @@ class Harness(ABC, Generic[ConfigT]):
             return  # a @stop refused a turn mid-rollout; the exit is expected
         if result.exit_code == 0:
             return
+        # A failed compaction ends the rollout like a framework limit, not as an error.
+        if result.exit_code == COMPACTION_FORMAT_VIOLATION_EXIT_CODE:
+            trace.stop("format_violation")
+            return
+        if result.exit_code == COMPACTION_FAILED_EXIT_CODE:
+            trace.stop("compaction_failed")
+            return
         # The real cause is at the END of a traceback, so keep the tail.
         detail = (result.stderr or result.stdout).strip()[-2000:] or "<no output>"
         if not await runtime.alive():
             raise SandboxError(
                 f"runtime died under harness {self.config.id!r} "
                 f"(exit {result.exit_code}): {detail}"
+            )
+        if result.exit_code == MODEL_TRANSPORT_ERROR_EXIT_CODE:
+            raise InterceptionError(
+                f"harness {self.config.id!r} model connection to interception failed: {detail}"
             )
         raise HarnessError(
             f"harness {self.config.id!r} exited {result.exit_code}: {detail}"
@@ -178,7 +261,11 @@ class Harness(ABC, Generic[ConfigT]):
         """Run this harness's `@metric` methods over the finished trace, recording
         each into `trace.metrics`. Metrics declare what they need (`task`, `trace`,
         `runtime`) and can read what the harness left behind in the runtime."""
-        available = {"task": trace.task.data, "trace": trace, "runtime": runtime}
+        available = {
+            "task": trace.task.data,
+            "trace": trace,
+            "runtime": runtime,
+        }
         fns = discover_decorated(self, "metric")
         seed(trace.metrics, (fn.__name__ for fn in fns))
         async with boundary(HarnessError, f"harness {self.config.id!r} metric"):
@@ -255,13 +342,13 @@ class Harness(ABC, Generic[ConfigT]):
         mcp_urls: dict[str, str],
         data: TaskData,
     ) -> ProgramResult:
-        """Run the harness program in `runtime` to completion and return its result.
+        """Run the harness program through `runtime` to completion and return its result.
         `data` is this segment's wire view of the task (`resolve_prompt(data)` — for
         a resumed exchange its prompt is the accreted conversation, and it may
         differ from `trace.task.data`, the run's recorded view); model calls must
         reach the interception server at `endpoint` (bearer token `secret`);
         `mcp_urls` are the task's tool servers to wire in. Each harness owns the
-        env its program needs (the bash/compact harnesses set OPENAI_*).
+        env its program needs (the compact harness sets OPENAI_*).
 
         The interception is the contract, not the process: a harness may run its
         loop in-process instead of launching a program, as long as every model call
@@ -299,6 +386,19 @@ class HarnessSession:
         self.data = data
         self.tool_interception_url = tool_interception_url
         self._closed = False
+        self.program = Program()
+        """The main program's job while a segment runs (`Runtime.run(..., program=)`)."""
+        self.memory = False
+        """Whether the rollout takes memory snapshots: the session then keeps no
+        connection into the box that a stopped box would break."""
+        self._attached: dict[str, Any] | None = None
+        """The state of the segment the restored box still runs (`reattach`)."""
+
+    async def steer(self, message: str, *, message_id: str | None = None) -> dict:
+        """Deliver a user message during a running turn, if supported by the harness."""
+        raise NotImplementedError(
+            f"harness {self.harness.config.id!r} does not support steering"
+        )
 
     async def turn(self, messages: Messages | None = None) -> None:
         """Run one harness segment while retaining session state for the next."""
@@ -306,9 +406,33 @@ class HarnessSession:
             raise HarnessError(
                 f"harness {self.harness.config.id!r} session is already closed"
             )
-        async with boundary(HarnessError, f"harness {self.harness.config.id!r}"):
-            result = await self._run(messages)
+        attached, self._attached = self._attached, None
+        token = current_program.set(self.program)
+        try:
+            async with boundary(HarnessError, f"harness {self.harness.config.id!r}"):
+                if attached is not None:
+                    result = await self._continue(attached)
+                else:
+                    result = await self._run(messages)
+        finally:
+            current_program.reset(token)
         await self.harness._check_result(self.trace, self.runtime, result)
+
+    def memory_state(self) -> dict[str, Any] | None:
+        """What `reattach` needs to continue the running segment in a box restored from
+        a memory snapshot taken now, or None when no segment runs."""
+        if self.program.job is None:
+            return None
+        return {"job": dict(self.program.job)}
+
+    def reattach(self, state: dict[str, Any]) -> None:
+        """Prepare this new session for a box restored from a memory snapshot: its
+        first `turn` waits for the segment the box still runs instead of starting
+        one. `state` is what `memory_state` returned when the snapshot was taken."""
+        self._attached = state
+
+    async def _continue(self, state: dict[str, Any]) -> ProgramResult:
+        return await self.runtime.attach(state["job"], program=self.program)
 
     async def _run(self, messages: Messages | None) -> ProgramResult:
         if messages is None:

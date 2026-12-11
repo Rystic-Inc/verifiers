@@ -15,7 +15,11 @@ from pydantic_config import BaseConfig
 from verifiers.v1.configs.env import EnvConfig
 from verifiers.v1.configs.harness import HarnessConfig
 from verifiers.v1.configs.judge import JudgeConfig
-from verifiers.v1.configs.task import DecoratedFunctionConfig, RewardFunctionConfig
+from verifiers.v1.configs.task import (
+    DecoratedFunctionConfig,
+    RewardFunctionConfig,
+    StopFunctionConfig,
+)
 from verifiers.v1.configs.taskset import TasksetConfig
 from verifiers.v1.env import Env
 from verifiers.v1.envs.single_agent import SingleAgentEnv
@@ -27,11 +31,21 @@ from verifiers.v1.utils.generic import concrete_type, prefix_validation_error
 
 
 def builtin_harness_ids() -> list[str]:
-    """The harness ids that ship with verifiers (the `verifiers.v1.harnesses`
-    subpackages)."""
+    """The harness ids that ship with verifiers: the `verifiers.v1.harnesses`
+    subpackages that export a `Harness`, by their hyphenated id."""
     from verifiers.v1 import harnesses
 
-    return sorted(m.name for m in pkgutil.iter_modules(harnesses.__path__))
+    ids = []
+    for info in pkgutil.iter_modules(harnesses.__path__):
+        if not info.ispkg:
+            continue
+        module = importlib.import_module(f"{harnesses.__name__}.{info.name}")
+        try:
+            _plugin_class(module, Harness, "harness")
+        except (AttributeError, TypeError):
+            continue
+        ids.append(info.name.replace("_", "-"))
+    return sorted(ids)
 
 
 def narrow_plugin_field(
@@ -42,7 +56,8 @@ def narrow_plugin_field(
 ) -> None:
     raw = data.get(field)
     if isinstance(raw, BaseConfig):
-        raw = raw.model_dump()
+        # Unset fields take the concrete type's defaults, which may narrow the base's.
+        raw = raw.model_dump(exclude_unset=True)
     raw = dict(raw or {})
     ident = raw.get("id") or default_id
     if not ident:
@@ -182,7 +197,7 @@ def environment_class(taskset_id: str, env_id: str = "") -> type[Env]:
 
 
 def load_environment(config: EnvConfig) -> Env:
-    """Construct the env for `config`. Every construction site (eval, serve, gepa)
+    """Construct the env for `config`. Every construction site (eval, serve)
     goes through here so subclass envs load everywhere."""
     return environment_class(config.taskset.id, config.id)(config)
 
@@ -213,15 +228,12 @@ def file_module(path: str) -> ModuleType:
 
 
 def plugged_fn(path: str) -> Callable[..., Any]:
-    """Resolve a plugged function's import path: `pkg.module.function`,
-    `pkg.module:function`, or `path/to/file.py:function`."""
+    """Resolve a plugged function's import path: `pkg.module:function` or
+    `path/to/file.py:function`."""
     module_path, _, attr = path.rpartition(":")
-    if not module_path:
-        module_path, _, attr = path.rpartition(".")
     if not module_path or not attr:
         raise ValueError(
-            f"fn {path!r} must be `pkg.module.function`, `pkg.module:function`, "
-            "or `path/to/file.py:function`"
+            f"fn {path!r} must be `pkg.module:function` or `path/to/file.py:function`"
         )
     if module_path.endswith(".py"):
         module = file_module(module_path)
@@ -239,7 +251,7 @@ def load_plugged_fn(
     attr: str,
     decorated: Callable[..., Any] | None = None,
 ) -> Callable[..., Any]:
-    """Build a task hook from a config entry: the imported async function — or, with
+    """Build a task hook from a config entry: the imported function — or, with
     no `fn`, the task's `decorated` method it overrides — wrapped under the plugged
     `name`, tagged like its `@vf.<attr>` equivalent. Unset metadata fields keep the
     wrapped function's tags."""
@@ -268,6 +280,11 @@ def load_plugged_fn(
         if weight is None:
             weight = getattr(fn, "_vf_weight", 1.0)
         plugged._vf_weight = weight
+    if isinstance(config, StopFunctionConfig):
+        skip_scoring = config.skip_scoring
+        if skip_scoring is None:
+            skip_scoring = getattr(fn, "stop_skip_scoring", False)
+        plugged.stop_skip_scoring = skip_scoring
     return plugged
 
 
@@ -301,7 +318,7 @@ def env_config_type(taskset_id: str, env_id: str = "") -> type[EnvConfig]:
 
 def resolve_env_config(data: dict | EnvConfig | None) -> EnvConfig:
     """Narrow raw env-config data to the concrete env class's config type and
-    validate. The one entry every consumer takes (CLI, TOML, the env-server wire),
+    validate. The one entry every consumer takes (CLI, TOML, a plain-data dump),
     so role fields always validate against the real config class."""
     if isinstance(data, EnvConfig):
         cls = env_config_type(data.taskset.id, data.id)

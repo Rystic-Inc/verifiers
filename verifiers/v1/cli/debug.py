@@ -2,11 +2,11 @@
 
 import asyncio
 import contextlib
-import logging
+import os
 import shlex
 import sys
 import time
-import traceback
+import uuid
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,7 @@ from uuid import uuid4
 from pydantic_config import cli
 
 import verifiers.v1 as vf
-from verifiers.v1.cli.output import append_trace, save_config
+from verifiers.v1.cli.output import save_config
 from verifiers.v1.cli.resolve import (
     extract_id,
     narrow_taskset_config,
@@ -24,19 +24,20 @@ from verifiers.v1.cli.resolve import (
     with_positional_taskset,
 )
 from verifiers.v1.configs.cli.debug import DebugConfig
-from verifiers.v1.runtimes import ProgramResult, Runtime, make_runtime
+from verifiers.v1.runtimes import ProgramResult, Runtime, make_backend
 from verifiers.v1.state import state_cls
 from verifiers.v1.task import Task
 from verifiers.v1.trace import AgentInfo, Error, Trace, TraceTask
 from verifiers.v1.utils.compile import resolve_runtime_config
 from verifiers.v1.utils.decorators import invoke
 from verifiers.v1.utils.interrupt import install_interrupt
-from verifiers.v1.utils.logging import setup_logging
+from verifiers.v1.utils.logging import get_logger, setup_logging
+from verifiers.v1.utils.trace_store import append_trace
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 USAGE = (
-    "usage: uv run debug [<taskset-id>] (--command <cmd> | --script-path <path>) "
+    "usage: uv run vf-debug [<taskset-id>] (--command <cmd> | --script-path <path>) "
     "[--runtime.type subprocess] [options] [@ file.toml]\n"
     "       runs setup, then one command or uploaded host script, and saves traces"
 )
@@ -105,13 +106,7 @@ def capture_trace_error(trace: Trace, error: BaseException) -> None:
     if isinstance(error, Exception):
         trace.record_error(error)
         return
-    trace.errors.append(
-        Error(
-            type=type(error).__name__,
-            message=str(error),
-            traceback=traceback.format_exc(),
-        )
-    )
+    trace.errors.append(Error.from_exception(error))
     trace.stop("error")
 
 
@@ -193,9 +188,7 @@ async def run_action(runtime: Runtime, config: DebugConfig) -> dict[str, Any]:
 
 async def debug_task(task: Task, config: DebugConfig) -> tuple[Trace, bool]:
     trace = Trace(
-        task=TraceTask(
-            type=type(task).__name__, data=task.data, key=task.key, hash=task.hash
-        ),
+        task=TraceTask.from_task(task),
         state=state_cls(type(task))(),
         # No agent plays here (no model, no harness): the seat records the
         # runtime policy, and the provisioned box lands on it below (id, resolved
@@ -213,20 +206,21 @@ async def debug_task(task: Task, config: DebugConfig) -> tuple[Trace, bool]:
         "reason": "not_run",
     }
     cancelled = False
-    runtime = make_runtime(
+    backend = make_backend(
         resolve_runtime_config(config.runtime, task),
         name=f"debug-{task.data.idx}-{uuid4().hex[:8]}",
     )
-    trace.agent.runtime = runtime.info
+    trace.agent.runtime = backend.info
     setup_timeout = (
         config.timeout.setup
         if config.timeout.setup is not None
         else task.data.timeout.setup
     )
     try:
-        runtime.env = dict(task.runtime_env())
+        backend.env = dict(task.runtime_env())
         trace.timing.boot.start = time.time()
-        await runtime.start()
+        await backend.start()
+        runtime = backend.bind()
         now = time.time()
         trace.timing.boot.end = now
         trace.timing.setup.start = now
@@ -234,7 +228,7 @@ async def debug_task(task: Task, config: DebugConfig) -> tuple[Trace, bool]:
             invoke(task.setup, {"trace": trace, "runtime": runtime}),
             setup_timeout,
         )
-        await runtime.prepare_execution([])
+        await backend.prepare_execution([])
         trace.timing.setup.end = time.time()
 
         trace.timing.agent.start = time.time()
@@ -253,7 +247,7 @@ async def debug_task(task: Task, config: DebugConfig) -> tuple[Trace, bool]:
         trace.split_agent_time()
         trace.info["debug"] = debug
         try:
-            await runtime.stop()
+            await backend.stop()
         except asyncio.CancelledError:
             # a task cancellation delivered mid-stop would abort before the caller can
             # persist the trace — absorb it here; the caller re-raises after appending
@@ -266,15 +260,12 @@ async def debug_task(task: Task, config: DebugConfig) -> tuple[Trace, bool]:
 
 
 async def run_debug(config: DebugConfig) -> list[Trace]:
-    taskset = vf.load_taskset(config.taskset)
-    if config.num_tasks is None and taskset.INFINITE:
+    taskset = vf.load_taskset(config.taskset).select(config.select)
+    if not taskset.bounded:
         raise ValueError(
             f"{type(taskset).__name__} is infinite - bound the run with -n"
         )
-    selected = taskset.shuffle() if config.shuffle else taskset
-    if config.num_tasks is not None:
-        selected = selected.head(config.num_tasks)
-    tasks = list(selected)
+    tasks = list(taskset)
     if isinstance(config.runtime, vf.SubprocessConfig) and any(
         type(t).NEEDS_CONTAINER or t.data.image for t in tasks
     ):
@@ -316,6 +307,8 @@ async def run_debug(config: DebugConfig) -> list[Trace]:
 
 
 def main(argv: list[str] | None = None) -> None:
+    # The run identity: every process this run spawns inherits it.
+    os.environ.setdefault("VF_RUN_ID", uuid.uuid4().hex)
     argv = with_positional_taskset(
         list(sys.argv[1:]) if argv is None else list(argv), flag="--taskset.id"
     )

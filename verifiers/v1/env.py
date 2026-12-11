@@ -2,24 +2,26 @@
 
 import asyncio
 import contextlib
-import logging
+import time
 import traceback
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import (
+    Any,
     Generic,
     TypeVar,
 )
 
 from verifiers.v1.agent import Agent, Agents, _EpisodeAgent
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.agent import AgentConfig
-from verifiers.v1.configs.env import (
-    EnvConfig,
-    _declared_agent_configs,
-    default_agent_harness,
+from verifiers.v1.configs.agent import (
+    AgentConfig,
+    agent_config_fields,
+    resolve_agent,
 )
+from verifiers.v1.configs.env import EnvConfig, default_agent_harness
 from verifiers.v1.episode import EnvInfo, Episode
 from verifiers.v1.errors import EnvError, boundary
 from verifiers.v1.harness import Harness, HarnessConfig
@@ -29,21 +31,27 @@ from verifiers.v1.interception import (
     requires_tunnel,
 )
 from verifiers.v1.mcp import SharedToolServer, serve_shared
+from verifiers.v1.restore import EpisodeCalls
 from verifiers.v1.runtimes import SubprocessConfig, runtime_is_local
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, Trace, TraceTask
-from verifiers.v1.utils.generic import concrete_type, deep_merge
+from verifiers.v1.utils.format import format_time
+from verifiers.v1.utils.generic import concrete_type
+from verifiers.v1.utils.logging import clip, get_logger, scope, short_id
 from verifiers.v1.utils.memory import trim_memory_periodically
 from verifiers.v1.utils.retries import run_episode_with_retry
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _as_error(e: Exception) -> Error:
     """`e` as an episode-level `Error`. Call inside the `except` handling `e` — the
     traceback comes from the active exception context."""
     return Error(
-        type=type(e).__name__, message=str(e), traceback=traceback.format_exc()
+        type=type(e).__name__,
+        message=str(e),
+        status_code=getattr(e, "status_code", None),
+        traceback=traceback.format_exc(),
     )
 
 
@@ -51,23 +59,23 @@ def _as_error(e: Exception) -> Error:
 class RunSlot:
     """One planned episode, observable while it happens: `traces` collects the
     current attempt (a retry restarts the list), `episode`/`done` land when final.
-    A runner that can't watch live traces (the env-server path) stamps `started`
+    A runner that can't watch live traces stamps `started`
     at dispatch so the slot still reads as running."""
 
     task: Task
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    """The episode's id. Stable across retries."""
     traces: list[Trace] = field(default_factory=list)
     episode: Episode | None = None
     done: bool = False
     started: float | None = None
-
-    @classmethod
-    def finished(cls, episode: Episode) -> "RunSlot":
-        return cls(
-            task=Task(episode.task.data),
-            traces=list(episode.traces),
-            episode=episode,
-            done=True,
-        )
+    restore: dict[str, Any] | None = None
+    """What another process saved of this episode (`episode_restore_point`, or a single
+    rollout's saved trace): the episode's first attempt continues it instead of starting
+    over."""
+    calls: EpisodeCalls | None = None
+    """The agent calls of the attempt in flight, for an owner that saves the episode
+    (`episode_restore_point`)."""
 
 
 ConfigT = TypeVar("ConfigT", bound=EnvConfig)
@@ -105,7 +113,7 @@ class Env(ABC, Generic[ConfigT]):
         self._default_harness = default_agent_harness(config.taskset.id)
         task_cls = type(self.taskset).task_type()
         self._task_cls: type[Task] = task_cls
-        self._agent_specs: dict[str, AgentConfig] = _declared_agent_configs(self.config)
+        self._agent_specs: dict[str, AgentConfig] = agent_config_fields(self.config)
         if not self._agent_specs:
             raise ValueError(
                 f"{type(self).__name__} declares no agents; declare each as an "
@@ -195,33 +203,23 @@ class Env(ABC, Generic[ConfigT]):
         completed: list[Trace],
         on_trace: Callable[[Trace], None] | None,
         on_discard: Callable[[Trace], None] | None,
+        calls: EpisodeCalls | None = None,
     ) -> Agents:
         """One episode's `Agents` — fresh value objects riding the live serving
         resources (nothing shared across concurrent episodes), sharing one semaphore
-        so the episode plays `--env.max-concurrent-agents` of them at a time;
-        `setup()` sees them first."""
+        so the episode plays `--env.max-concurrent-agents` of them at a time, and one
+        call log (`calls`); `setup()` sees them first."""
         limit = self.config.max_concurrent_agents
         gate = asyncio.Semaphore(limit) if limit else None
 
         def make(name: str, spec: AgentConfig) -> Agent:
             # Unpinned fields fall back to the run's ctx / the taskset's harness.
-            sampling = ctx.sampling
-            if spec.sampling is not None:
-                sampling = sampling.model_copy(
-                    update=deep_merge(
-                        sampling.model_dump(exclude_unset=True),
-                        spec.sampling.model_dump(exclude_unset=True),
-                    )
-                )
-            resolved = spec.model_copy(
-                update={
-                    "harness": spec.harness
-                    if spec.harness is not None
-                    else self._default_harness,
-                    "model": spec.model if spec.model is not None else ctx.model,
-                    "sampling": sampling,
-                    "client": spec.client if spec.client is not None else ctx.client,
-                }
+            resolved = resolve_agent(
+                spec,
+                model=ctx.model,
+                client=ctx.client,
+                sampling=ctx.sampling,
+                harness=self._default_harness,
             )
             return _EpisodeAgent(
                 resolved,
@@ -234,6 +232,7 @@ class Env(ABC, Generic[ConfigT]):
                 on_trace=on_trace,
                 on_discard=on_discard,
                 warned_resources=self._warned_resources,
+                calls=calls,
             )
 
         agents = Agents(self.config, make)
@@ -246,6 +245,10 @@ class Env(ABC, Generic[ConfigT]):
         *,
         on_trace: Callable[[Trace], None] | None = None,
         on_discard: Callable[[Trace], None] | None = None,
+        episode_id: str | None = None,
+        attempt: int = 1,
+        restore: dict[str, Any] | None = None,
+        calls: EpisodeCalls | None = None,
     ) -> Episode:
         """One episode of `task`, minted as the wire atom: `setup()` then `run()`
         over fresh agents, then `finalize()`. Its agents run one at a time
@@ -254,17 +257,17 @@ class Env(ABC, Generic[ConfigT]):
         Traces join the episode as runs complete — a hook raising mid-way yields the
         completed subset, its exception on the episode's `errors`. `on_trace` observes
         each agent-run's trace at mint; `on_discard` its abandonment (a per-agent
-        retry mints a replacement)."""
+        retry replaces it). `episode_id` and `attempt` place a retry under the
+        episode it repeats. `restore` continues a saved episode (`RunSlot.restore`);
+        `calls` is the attempt's call log, made from `restore` when not given."""
         episode = Episode(
+            **({"id": episode_id} if episode_id is not None else {}),
+            attempt=attempt,
             env=EnvInfo(id=self.config.env_id),
-            task=TraceTask(
-                type=type(task).__name__,
-                data=task.data,
-                key=task.key,
-                hash=task.hash,
-            ),
+            task=TraceTask.from_task(task),
         )
-        agents = self._episode_agents(ctx, episode.traces, on_trace, on_discard)
+        calls = EpisodeCalls.continuing(restore) if calls is None else calls
+        agents = self._episode_agents(ctx, episode.traces, on_trace, on_discard, calls)
         try:
             async with asyncio.timeout(self.config.timeout.episode):
                 async with boundary(EnvError, f"{type(self).__name__}.setup()"):
@@ -283,6 +286,7 @@ class Env(ABC, Generic[ConfigT]):
                     f"{type(self).__name__}.run() exceeded its "
                     f"{self.config.timeout.episode:g}s deadline (--env.timeout.episode)"
                 )
+                episode.is_timeout = True
             episode.errors.append(_as_error(e))
             # The completed subset is the crash-safe episode; ok stays False.
             return episode
@@ -297,6 +301,7 @@ class Env(ABC, Generic[ConfigT]):
                     f"{type(self).__name__}.finalize() exceeded its "
                     f"{self.config.timeout.finalize:g}s deadline (--env.timeout.finalize)"
                 )
+                episode.is_timeout = True
             episode.errors.append(_as_error(e))
             return episode
         # Both hooks and every trace concluded — stamp the attempt's verdict
@@ -316,16 +321,27 @@ class Env(ABC, Generic[ConfigT]):
         ctx: ModelContext,
         semaphore: asyncio.Semaphore | None = None,
         on_complete: Callable[[Episode], Awaitable[None]] | None = None,
+        on_trace: Callable[[Trace], None] | None = None,
     ) -> Episode:
         """Run one planned episode to completion, with whole-episode
         retries per `--env.retries`; `semaphore` bounds concurrent EPISODES — one
         permit for the attempt in flight, held across the whole of it (its agents,
         their boxes, `finalize()`) and released before a retry's backoff and before
-        `on_complete` (the runners' persistence hook, which fires when final)."""
+        `on_complete` (the runners' persistence hook, which fires when final).
+        `on_trace` sees each trace at mint, after it joined `slot.traces`."""
+
+        attempts = 0
 
         async def attempt() -> Episode:
+            nonlocal attempts, started
+            attempts += 1
             slot.traces = []  # a retry shows the fresh attempt's traces
             live = slot.traces
+
+            def minted(trace: Trace) -> None:
+                live.append(trace)
+                if on_trace is not None:
+                    on_trace(trace)
 
             def discard(trace: Trace) -> None:
                 # A retried agent attempt abandons its trace; drop it from the view.
@@ -333,14 +349,71 @@ class Env(ABC, Generic[ConfigT]):
                     live.remove(trace)
 
             async with semaphore or contextlib.nullcontext():
-                return await self.run_episode(
-                    slot.task,
-                    ctx,
-                    on_trace=live.append,
-                    on_discard=discard,
-                )
+                if started is None:
+                    started = time.perf_counter()
+                    data = slot.task.data
+                    optional = (
+                        ("name", data.name),
+                        ("id", data.id),
+                        ("image", data.image),
+                    )
+                    logger.info(
+                        "Starting episode env=%s idx=%s%s",
+                        self.config.env_id,
+                        data.idx,
+                        "".join(f" {k}={v}" for k, v in optional if v is not None),
+                    )
+                # A retry of the episode starts over.
+                restore = slot.restore if attempts == 1 else None
+                while True:
+                    slot.calls = EpisodeCalls.continuing(restore)
+                    episode = await self.run_episode(
+                        slot.task,
+                        ctx,
+                        on_trace=minted,
+                        on_discard=discard,
+                        episode_id=slot.id,
+                        attempt=attempts,
+                        calls=slot.calls,
+                    )
+                    if restore is None or slot.calls.diverged is None:
+                        return episode
+                    # The env's program took another path than in the saved
+                    # episode: it starts over, and keeps its retries. Calls the
+                    # program started beside the diverged one may still run.
+                    logger.warning("Starting episode over: %s", slot.calls.diverged)
+                    await slot.calls.cancel_running()
+                    restore = None
+                    live.clear()
 
-        episode = await run_episode_with_retry(attempt, self.config.retries)
+        started: float | None = None
+        with scope(episode=short_id(slot.id)):
+            episode = await run_episode_with_retry(attempt, self.config.retries)
+            elapsed = format_time(
+                time.perf_counter() - (started or time.perf_counter())
+            )
+            failed = sum(not trace.ok for trace in episode.traces)
+            if episode.ok:
+                logger.info(
+                    "Finished episode in %s rollouts=%d failed=%d",
+                    elapsed,
+                    len(episode.traces),
+                    failed,
+                )
+            else:
+                # Name a failed rollout's error first: ok traces keep recovered
+                # retry errors, and `episode.errors` starts with earlier attempts'.
+                errors = [t.last_error for t in episode.traces if not t.ok]
+                errors += episode.errors[-1:]
+                error = next((e for e in errors if e is not None), None)
+                reason = f" - {error.type}: {clip(error.message)}" if error else ""
+                logger.warning(
+                    "Failed episode in %s rollouts=%d failed=%d%s",
+                    elapsed,
+                    len(episode.traces),
+                    failed,
+                    reason,
+                )
         slot.traces = list(episode.traces)
         slot.episode = episode
         slot.done = True
@@ -353,7 +426,7 @@ class Env(ABC, Generic[ConfigT]):
     @contextlib.asynccontextmanager
     async def serving(self):
         """Hold the env-level serving resources for the duration of an eval; plan and
-        run slots inside. Torn down on exit (`teardown()`, then the framework's)."""
+        run slots inside. Torn down on exit (`stop()`, then the framework's)."""
         async with self.shared_tools() as shared:
             interception = make_interception(
                 self.config.interception,

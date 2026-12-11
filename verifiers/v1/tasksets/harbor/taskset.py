@@ -3,22 +3,22 @@
 The Harbor CLI downloads and caches each task directory. Its verifier runs in the
 runtime the harness edited — or, when the task asks for it with
 ``[verifier].environment_mode = "separate"``, in a second box the agent never
-touched, carrying only what the task declared — the harbor env provisions and
-grades that box (see ``env.py``). Either way the score lands in
+touched, carrying only what the task declared — the rollout provisions and
+grades that box. Either way the score lands in
 ``/logs/verifier/reward.json`` or the legacy ``reward.txt``.
 
-A pullable ``[environment].docker_image`` becomes ``TaskData.image``. Verifiers does
-not build Dockerfile-only environments, so those are rejected unless ``ignore_dockerfile``
+A pullable ``[environment].docker_image`` becomes ``TaskData.image``. Compose can build
+its workspace from ``environment/Dockerfile``. Single-container Dockerfile-only
+environments are rejected unless ``ignore_dockerfile``
 deliberately uses the harness runtime image. Tasks without an environment also use that
-image unless ``require_image`` is set. The same rule applies to a declared
-``[verifier.environment]``: it needs a pullable ``docker_image``, since Harbor would
-otherwise build the verifier image from ``tests/Dockerfile``.
+image unless ``require_image`` is set. Separate verifiers prefer their own image
+or tests build definition, then fall back to the agent environment. Unsupported verifier builds are rejected unless
+``ignore_dockerfile`` explicitly selects the fallback image.
 """
 
 import asyncio
 import hashlib
 import io
-import logging
 import shutil
 import subprocess
 import sys
@@ -28,39 +28,57 @@ import time
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
+from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.configs.scoring import ScoringConfig
 from verifiers.v1.configs.task import TaskConfig
 from verifiers.v1.configs.taskset import TasksetConfig
 from verifiers.v1.errors import SandboxError, TaskError
 from verifiers.v1.runtimes import Runtime
+from verifiers.v1.runtimes.deployment import Deployment
 from verifiers.v1.state import State
 from verifiers.v1.task import Task, TaskData, TaskResources, TaskTimeout
 from verifiers.v1.taskset import Taskset
 from verifiers.v1.trace import Trace
-from verifiers.v1.utils.artifacts import Artifact, collect
+from verifiers.v1.utils.artifacts import (
+    ARTIFACTS_DIR,
+    MAX_ARTIFACT_BYTES,
+    Artifact,
+    collect,
+)
 from verifiers.v1.utils.decorators import reward
+from verifiers.v1.utils.env import resolve_env
+from verifiers.v1.utils.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 CACHE = Path.home() / ".cache" / "harbor"
 HARBOR_INSTALL_HINT = "uv sync --python 3.12 --extra harbor"
 REWARD_JSON = "/logs/verifier/reward.json"
 MAX_REWARD_BYTES = 1024 * 1024
+MAX_VERIFIER_OUTPUT_CHARS = 16 * 1024
 REWARD_JSON_ADAPTER = TypeAdapter(
-    float | Annotated[dict[str, float], Field(min_length=1)],
+    dict[str, float],
     config=ConfigDict(strict=True, allow_inf_nan=False),
+)
+
+REWARD_SCALAR_ADAPTER = TypeAdapter(
+    float, config=ConfigDict(strict=True, allow_inf_nan=False)
 )
 
 
 class HarborTaskConfig(TaskConfig):
+    reward_key: str = Field("reward", min_length=1)
+    """Named verifier value used as the training reward; other values remain metrics."""
     mcp_servers: list[dict] = Field(default_factory=list)
     """Task-declared connections, bound from HarborData during construction."""
 
 
 class HarborConfig(TasksetConfig):
+    artifact_max_bytes: int = Field(MAX_ARTIFACT_BYTES, gt=0)
+    """Total archive bytes collected from one solver, across all its services."""
     task: HarborTaskConfig = HarborTaskConfig()
     dataset: str = "harbor/hello-world"
     """A Harbor Hub package id ("org/name" or "org/name@ref"), where ref is a
@@ -75,9 +93,9 @@ class HarborConfig(TasksetConfig):
     tasks: list[str] | None = None
     """Optional subset of task names to load (None = all)."""
     ignore_timeouts: bool = True
-    """Drop each task's declared agent and verifier timeouts so rollouts run
-    unbounded (unless run-level `--timeout.*` limits are set). Task timeouts are
-    authored against Harbor's runtime and confound model capability with inference
+    """Drop each task's declared agent and verifier timeouts so rollouts use only the
+    configured `--env.<agent>.timeout.*` and `--env.timeout.*` limits (none by default). Task
+    timeouts are authored against Harbor's runtime and confound model capability with inference
     speed; set False to apply them anyway."""
     timeout_multiplier: float = Field(1.0, gt=0)
     """Scale each task's agent and verifier timeouts. Only applies with
@@ -87,8 +105,8 @@ class HarborConfig(TasksetConfig):
     require_image: bool = False
     """For a task with NO declared environment at all (no docker_image, no Dockerfile),
     whether to reject it (True) or run it on the runtime's default image (False). A task
-    whose environment is a `Dockerfile` is rejected too (building Dockerfiles isn't
-    supported), unless `ignore_dockerfile`."""
+    whose environment is only a `Dockerfile` without Compose is rejected too,
+    unless `ignore_dockerfile`."""
     ignore_dockerfile: bool = False
     """Run a task whose environment is only a `Dockerfile` on the harness runtime's image
     instead of rejecting it. The Dockerfile is NOT built, so the task scores against the
@@ -107,10 +125,16 @@ class Author(BaseModel):
 
 
 class CollectHook(BaseModel):
-    """One `[[verifier.collect]]` command, run in the agent's box by `finalize`."""
+    """One `[[verifier.collect]]` command, run in its service by `finalize`."""
 
     command: str
     timeout_sec: float = 600.0
+    service: str = "main"
+
+
+class HarborArtifact(Artifact):
+    service: str = "main"
+    """The Compose service to collect from; the grader restores at the same path."""
 
 
 class VerifierConfig(BaseModel):
@@ -119,9 +143,6 @@ class VerifierConfig(BaseModel):
     `None` on `HarborData` means shared — grade where the agent worked, which is still
     Harbor's default and every task that says nothing."""
 
-    image: str | None = None
-    """Pullable ref from `[verifier.environment].docker_image`. None keeps the task's
-    own image, which is what Harbor's fresh copy of `[environment]` resolves to."""
     resources: TaskResources = TaskResources()
     workdir: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
@@ -131,9 +152,9 @@ class VerifierConfig(BaseModel):
     declared `[verifier.environment]`. A fresh copy inherits the agent box's resolved
     resources; a declared environment states its own, and what it omits falls back to
     the run's rather than to the agent's task-derived values."""
-    network_allow: list[str] = Field(default_factory=lambda: ["*"])
-    """Destinations the verifier may reach, from the verifier's network mode. `["*"]`
-    is unrestricted; `[]` is Harbor's `no-network` / `allow_internet = false`."""
+    network: NetworkPolicyConfig = Field(default_factory=NetworkPolicyConfig)
+    """What the verifier may reach, from the verifier's network mode. `allow=["*"]` is
+    unrestricted; `allow=[]` is Harbor's `no-network` / `allow_internet = false`."""
 
 
 class HarborData(TaskData):
@@ -157,10 +178,16 @@ class HarborData(TaskData):
     healthcheck: dict | None = None
     mcp_servers: list[dict] = Field(default_factory=list)
     """Task-declared MCP servers, preserved for served-task reconstruction."""
+    compose_build_dockerfile: bool = False
+    """Use environment/Dockerfile when Compose's workspace has no image or build."""
+    verifier_image: str | None = None
+    """Pullable image for a separate verifier, containing the complete `/tests` suite.
+    None keeps the solver image and stages the task package's tests."""
     verifier_env: dict[str, str] = Field(default_factory=dict)
     """Raw [verifier.env] entries (literals or `${VAR}`/`${VAR:-default}` templates).
     Resolved against the host environment at scoring time, like `harbor run` — so a
     verifier that needs judge API keys or configuration actually receives them."""
+    artifacts: list[HarborArtifact] = Field(default_factory=list)
     collect: list[CollectHook] = Field(default_factory=list)
     """`[[verifier.collect]]` blocks: commands that snapshot runtime state into files
     after the agent stops, so the files can travel to a grading box as artifacts."""
@@ -181,17 +208,71 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
 
     @classmethod
     def toolsets(cls, config: HarborTaskConfig):
-        from .toolset import HarborMCPConfig, HarborMCPToolset
+        from .toolset import HarborMCPAdapter, HarborMCPConfig
 
         return super().toolsets(config) + [
-            HarborMCPToolset(HarborMCPConfig(colocated=True, server=server))
+            HarborMCPAdapter(HarborMCPConfig(server=server))
             for server in config.mcp_servers
         ]
+
+    def deployment_spec(self):
+        from verifiers.v1.runtimes.compose import ComposeSpec
+
+        if (Path(self.data.task_dir) / "environment/docker-compose.yaml").is_file():
+            return ComposeSpec(
+                self.data.task_dir,
+                image_override=self.data.image is not None,
+                build_dockerfile=self.data.compose_build_dockerfile,
+            )
+        return super().deployment_spec()
+
+    @property
+    def scoring(self) -> ScoringConfig:
+        # Keep tasksets that populate verifier_env compatible with the common policy.
+        return self.data.scoring.model_copy(
+            update={"env": {**self.data.verifier_env, **(self.data.scoring.env or {})}}
+        )
+
+    def grading_task(self, runtime: Runtime, *, scoring: ScoringConfig):
+        # Custom Harbor verifiers may still pass verifier_env explicitly to run().
+        # Give them the merged raw values, without resolving or mutating solver data.
+        task = self.with_data(verifier_env=dict(scoring.env or {}), scoring=scoring)
+        if scoring.mode == "shared":
+            return task.with_data(verifier=None, verifier_image=None)
+        if task.data.verifier is None:
+            task = task.with_data(
+                verifier=VerifierConfig(fresh_copy=True, env=task.data.env)
+            )
+        if task.data.verifier_image is None:
+            task = task.with_data(
+                image=runtime.config.image, workdir=runtime.config.workdir
+            )
+        return type(self)(verifier_box_data(task.data), self.config)
+
+    async def finalize_services(
+        self, trace: Trace, targets: dict[str, Runtime]
+    ) -> None:
+        declared = dict.fromkeys(
+            entry.service for entry in (*self.data.collect, *self.data.artifacts)
+        )
+        if missing := declared.keys() - targets.keys():
+            raise TaskError(f"Unknown services: {sorted(missing)}")
+        sidecars = {name: targets[name] for name in declared if name != "main"}
+        if sidecars:
+            await self.finalize(trace, targets["main"], sidecars)
 
     def runtime_env(self) -> dict[str, str]:
         return resolve_env(self.data.env)
 
-    async def setup(self, runtime: Runtime) -> None:
+    async def setup(
+        self, runtime: Runtime, deployment: Deployment | None = None
+    ) -> None:
+        if deployment is not None:
+            declared = {
+                entry.service for entry in (*self.data.collect, *self.data.artifacts)
+            }
+            if missing := declared - deployment.target_backends.keys():
+                raise TaskError(f"Unknown services: {sorted(missing)}")
         if self.data.upload_environment:
             await runtime.write(
                 "/tmp/environment.tgz",
@@ -244,21 +325,27 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 else healthcheck.interval_sec
             )
 
-    async def finalize(self, trace: Trace, runtime: Runtime) -> None:
-        """Run Harbor's collect hooks while the agent's box is still alive.
+    async def finalize(
+        self,
+        trace: Trace,
+        runtime: Runtime,
+        sidecars: dict[str, Runtime] | None = None,
+    ) -> None:
+        """Run collect hooks in authored order, then add artifacts to the trace, for
+        main or, when given, the named sidecars.
 
-        Harbor runs these after the agent phase and before artifact collection, which
-        is exactly what `finalize` means here, so the hook maps onto the existing
-        lifecycle rather than needing a stage of its own.
+        Harbor runs main's after the agent phase, which is exactly what `finalize`
+        means. The rollout collects sidecars once main has stopped.
 
         Strict, unlike `harbor run`, which logs a failed hook and carries on: there the
         output is observability, here it is a grading input, and a silently absent file
         makes the verifier score a stale state instead of failing loudly.
         """
-        for hook in self.data.collect:
+        runtimes = sidecars or {"main": runtime}
+        for hook in [hook for hook in self.data.collect if hook.service in runtimes]:
             try:
                 result = await asyncio.wait_for(
-                    runtime.run(["sh", "-c", hook.command], {}),
+                    runtimes[hook.service].run(["sh", "-c", hook.command], {}),
                     hook.timeout_sec,
                 )
             except TimeoutError as exc:
@@ -271,16 +358,37 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                     f"collect hook failed (exit {result.exit_code}): "
                     f"{hook.command}\n{detail}"
                 )
-        if not self.scoring_deferred:
-            trace.state.artifacts = await collect(runtime, self.data.artifacts)
+        for service, source_runtime in runtimes.items():
+            used = sum(len(data or b"") for data in trace.state.artifacts.values())
+            collected = await collect(
+                source_runtime,
+                [
+                    artifact
+                    for artifact in self.data.artifacts
+                    if artifact.service == service
+                ],
+                max_bytes=self.data.artifact_max_bytes - used,
+                sweep=service == "main",
+            )
+            # Every service restores into the grader's one filesystem.
+            roots = [PurePosixPath(root) for root in trace.state.artifacts]
+            for source in map(PurePosixPath, collected):
+                if any(
+                    source.is_relative_to(root) or root.is_relative_to(source)
+                    for root in roots
+                ):
+                    raise RuntimeError(
+                        f"artifact {str(source)!r} overlaps another service's"
+                    )
+            trace.state.artifacts.update(collected)
 
     async def stage_verifier(self, trace: Trace, runtime: Runtime) -> None:
-        if any(
+        if self.scoring.mode == "isolated" and any(
             PurePosixPath(root).is_relative_to("/tests")
             for root in trace.state.artifacts
         ):
             raise TaskError("Harbor artifacts cannot restore into /tests")
-        await self.stage_tests(runtime, wipe=True)
+        await self.stage_tests(runtime, wipe=self.data.verifier is not None)
         self.verifier_staged = True
 
     async def stage_tests(self, runtime: Runtime, wipe: bool = False) -> None:
@@ -293,19 +401,76 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
         # Harbor's dedicated verifier image owns the complete test suite and its
         # dependencies. Mixing it with packaged tests can retain obsolete helpers.
         stage = "test -f /tests/test.sh"
-        if self.data.verifier is None or self.data.verifier.image is None:
+        clear = ""
+        setup = (
+            runtime.with_user("root")
+            if runtime.backend.SUPPORTS_USER_SWITCHING
+            else runtime
+        )
+        if self.data.verifier is None or self.data.verifier_image is None:
+            owner = ""
+            if runtime.backend.SUPPORTS_USER_SWITCHING:
+                identity = await runtime.run(["sh", "-c", "id -u; id -g"], {})
+                ids = identity.stdout.split()
+                if (
+                    identity.exit_code
+                    or len(ids) != 2
+                    or not all(value.isdigit() for value in ids)
+                ):
+                    raise TaskError(
+                        f"staging tests failed: could not resolve staging user "
+                        f"(exit {identity.exit_code}): "
+                        f"{(identity.stderr or identity.stdout).strip()[-500:]}"
+                    )
+                owner = f" && chown {ids[0]}:{ids[1]} /tests && chmod u+rwx /tests"
+            # The packaged tests must be all that is in /tests: in a shared box the
+            # agent may have left a conftest.py or pytest.ini there, which the tests
+            # would load. An existing directory is emptied in place using POSIX sh
+            # (preserving any mount point); anything else (a symlink, a file, nothing)
+            # is replaced by a fresh directory. Ownership is set to the staging user
+            # when switching from root, so a pre-existing /tests (e.g. mode 0700 owned
+            # by agent_user) or missing /tests never blocks the non-root unpack.
+            # Also clear /tmp/tests.tgz first so an agent-planted file or symlink at
+            # that path cannot be written through by `runtime.write`.
+            clear = (
+                "if [ -d /tests ] && [ ! -L /tests ]; then "
+                "for p in /tests/* /tests/.[!.]* /tests/..?*; do "
+                'if [ -e "$p" ] || [ -L "$p" ]; then rm -rf -- "$p" || exit 1; fi; '
+                "done; "
+                "else rm -f /tests && mkdir /tests; fi"
+                f"{owner} && rm -rf /tmp/tests.tgz && "
+            )
+            # The archive holds the hidden tests: left in /tmp, it stays readable by
+            # whatever `test.sh` runs as another user, however /tests is protected.
+            stage = "tar -xzf /tmp/tests.tgz -C /tests && rm -f /tmp/tests.tgz"
+        # Verifier subprocesses can use different users; opening their log directory
+        # requires its owner or root, even when it is already writable. A grading box
+        # of its own starts with an empty log directory: anything already there came
+        # from the image or from the agent's restored artifacts, not from this grader.
+        isolated = wipe or self.scoring.mode == "isolated"
+        prepare = (
+            f"{clear}{'rm -rf /logs/verifier && ' if isolated else ''}"
+            f"mkdir -p /logs/verifier {ARTIFACTS_DIR} && "
+            f"chmod 777 /logs/verifier {ARTIFACTS_DIR}"
+        )
+        result = await setup.run(["sh", "-c", prepare], {})
+        if result.exit_code:
+            raise TaskError(
+                f"staging tests failed (exit {result.exit_code}): "
+                f"{(result.stderr or result.stdout).strip()[-500:]}"
+            )
+        if clear:
             await runtime.write(
                 "/tmp/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
             )
-            stage = (
-                f"{'rm -rf /tests && ' if wipe else ''}"
-                "mkdir -p /tests && tar -xzf /tmp/tests.tgz -C /tests"
-            )
-        command = (
-            "rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && "
-            f"mkdir -p /logs/verifier && {stage}"
+        result = await runtime.run(
+            [
+                "sh",
+                "-c",
+                f"rm -f /logs/verifier/reward.json /logs/verifier/reward.txt && {stage}",
+            ],
+            {},
         )
-        result = await runtime.run(["sh", "-c", command], {})
         if result.exit_code:
             raise TaskError(
                 f"staging tests failed (exit {result.exit_code}): "
@@ -319,11 +484,17 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
                 raise TaskError(
                     f"task {self.data.name!r} declares a separate verifier "
                     '([verifier].environment_mode = "separate"); grade it through '
-                    "the harbor env (this taskset's default), or force shared "
+                    "the standard task execution lifecycle, or force shared "
                     "grading with --taskset.ignore-separate-verifier"
                 )
         else:
-            await self.stage_tests(runtime)
+            # Grading is trusted: unless scoring declares its network, a shared-box
+            # verifier must not inherit the agent phase's network restrictions (Harbor
+            # test scripts install their tools).
+            if self.scoring.network is None:
+                await runtime.set_network(NetworkPolicyConfig())
+            if not self.verifier_staged:
+                await self.stage_tests(runtime)
         return await self.run_verifier(runtime, trace)
 
     async def run_verifier(
@@ -331,48 +502,80 @@ class HarborTask(Task[HarborData, State, HarborTaskConfig]):
     ) -> float | dict[str, float]:
         # By absolute path, in the runtime's configured workdir: Harbor execs the
         # script the same way, and scripts do grade the agent's work at `$PWD`.
-        await runtime.run(
-            ["bash", "/tests/test.sh"], resolve_env(self.data.verifier_env)
+        # The reward file is authoritative even when the script exits nonzero.
+        result = await runtime.run(
+            ["bash", "/tests/test.sh"],
+            resolve_env(
+                {
+                    key: value
+                    for key, value in (self.scoring.env or {}).items()
+                    if key not in runtime.env
+                }
+            ),
         )
+        trace.info.setdefault("scoring_diagnostics", {})["harbor"] = {
+            "exit_code": result.exit_code,
+            "stdout": result.stdout[-MAX_VERIFIER_OUTPUT_CHARS:],
+            "stderr": result.stderr[-MAX_VERIFIER_OUTPUT_CHARS:],
+            "stdout_truncated": len(result.stdout) > MAX_VERIFIER_OUTPUT_CHARS,
+            "stderr_truncated": len(result.stderr) > MAX_VERIFIER_OUTPUT_CHARS,
+        }
         scores = await self.read_reward_json(runtime)
-        if scores is not None:
-            if isinstance(scores, dict) and "reward" in scores:
-                trace.record_metrics(
-                    {key: value for key, value in scores.items() if key != "reward"}
-                )
-                return {"reward": scores["reward"]}
-            return scores
-        try:
-            reward = (
-                (
-                    await runtime.read(
-                        "/logs/verifier/reward.txt", max_bytes=MAX_REWARD_BYTES
+        if scores is None:
+            try:
+                value = (
+                    (
+                        await runtime.read(
+                            "/logs/verifier/reward.txt", max_bytes=MAX_REWARD_BYTES
+                        )
                     )
+                    .decode()
+                    .strip()
                 )
-                .decode()
-                .strip()
+                scores = {"reward": REWARD_SCALAR_ADAPTER.validate_python(float(value))}
+            except (SandboxError, OSError, ValueError) as exc:
+                raise TaskError(
+                    "Harbor verifier produced no reward.json and no valid reward.txt "
+                    f"(exit {result.exit_code}): "
+                    f"{(result.stderr or result.stdout).strip()[-500:]}"
+                ) from exc
+        key = self.config.reward_key
+        if key not in scores:
+            raise TaskError(
+                f"Harbor verifier reward key {key!r} is missing; "
+                f"available keys: {sorted(scores)}. "
+                "Set task.reward_key to select a named verifier reward."
             )
-            return float(reward or 0)
-        except (SandboxError, OSError, ValueError):
-            return 0.0
+        trace.record_metrics(
+            {name: value for name, value in scores.items() if name != key}
+        )
+        return {key: scores[key]}
 
-    async def read_reward_json(
-        self, runtime: Runtime
-    ) -> float | dict[str, float] | None:
-        """Read Harbor's scalar or keyed JSON reward, if it is valid.
+    async def read_reward_json(self, runtime: Runtime) -> dict[str, float] | None:
+        """JSON takes precedence whenever present; invalid or unreadable JSON fails.
 
-        Bounded: this is a grading input, and nothing guarantees its size.
+        Only absence permits text fallback. Reads remain bounded at the source.
         """
+        exists = await runtime.run(
+            ["sh", "-c", 'test -e "$1" || test -L "$1"', "vf-reward", REWARD_JSON], {}
+        )
+        if exists.exit_code == 1:
+            return None
+        if exists.exit_code:
+            raise TaskError(f"Cannot inspect Harbor reward file {REWARD_JSON}")
         try:
             return REWARD_JSON_ADAPTER.validate_json(
                 await runtime.read(REWARD_JSON, max_bytes=MAX_REWARD_BYTES)
             )
-        except (SandboxError, OSError, ValidationError):
-            return None
+        except (SandboxError, OSError, ValidationError) as exc:
+            raise TaskError(
+                "Harbor verifier produced invalid or unreadable reward.json; "
+                "expected an object of finite numeric rewards"
+            ) from exc
 
 
 def verifier_box_data(data: HarborData) -> HarborData:
-    """The verifier's box, declared as task data — the harbor env resolves the
+    """The verifier's box, declared as task data — the rollout resolves the
     grading runtime from it (image, workdir, resources, network policy), exactly
     as the solver's box resolves from the solver task's.
 
@@ -387,17 +590,61 @@ def verifier_box_data(data: HarborData) -> HarborData:
     return data.model_copy(
         update={
             "name": f"{data.name} (verifier)",
-            "image": verifier.image if verifier.image is not None else data.image,
+            "image": data.verifier_image
+            if data.verifier_image is not None
+            else data.image,
             "workdir": data.workdir if fresh else verifier.workdir,
             "resources": data.resources if fresh else verifier.resources,
-            "upload_environment": data.upload_environment if fresh else False,
-            "env": dict(verifier.env),
+            "upload_environment": data.upload_environment
+            if data.verifier_image is None
+            else False,
+            "env": {
+                **verifier.env,
+                **(
+                    dict.fromkeys(data.scoring.judge.env, "")
+                    if data.scoring.judge is not None
+                    else {}
+                ),
+            },
             "healthcheck": verifier.healthcheck,
+            "skills": [],
             "mcp_servers": [],
-            "network_allow": list(verifier.network_allow),
-            "network_block": [],
+            "network": verifier.network,
         }
     )
+
+
+def harbor_network(network) -> NetworkPolicyConfig:
+    """A Harbor network mode as a network policy: `public` is unrestricted, and the
+    other modes allow only their hosts (none for `no-network`)."""
+    from harbor.models.task.config import NetworkMode
+
+    if network.network_mode == NetworkMode.PUBLIC:
+        return NetworkPolicyConfig()
+    return NetworkPolicyConfig(allow=list(network.allowed_hosts))
+
+
+def shared_grading_network(parsed) -> NetworkPolicyConfig | None:
+    """The network a shared-box verifier grades under: Harbor's verifier phase policy,
+    or the `[environment]` baseline when the phase declares none. None opens the box for
+    grading, as for a public verifier. A restricted verifier beside a public agent phase
+    also grades open: its box started without a policy, so it cannot take one."""
+    from harbor.models.task.config import NetworkMode
+
+    baseline = parsed.environment.resolve_baseline()
+    grading = parsed.verifier.explicit_phase_policy() or baseline
+    if grading.network_mode == NetworkMode.PUBLIC:
+        return None
+    agent = parsed.agent.explicit_phase_policy() or baseline
+    if agent.network_mode == NetworkMode.PUBLIC:
+        logger.warning(
+            "Harbor task declares a %s verifier beside a public agent phase; shared "
+            "grading cannot restrict a box that started open, so it grades with open "
+            "network",
+            grading.network_mode.value,
+        )
+        return None
+    return harbor_network(grading)
 
 
 def task_resources(environment, multiplier: float) -> TaskResources:
@@ -519,27 +766,55 @@ def resolve_image(
     image: str | None,
     require_image: bool,
     ignore_dockerfile: bool = False,
+    *,
+    verifier: bool = False,
 ) -> str | None:
     """Choose a pullable image without silently ignoring a declared Dockerfile.
 
-    ``None`` tells the runtime to keep the harness image. That is the intended
-    fallback for tasks with no environment, but would score a Dockerfile task in
-    the wrong environment unless the user explicitly opts in.
+    ``None`` lets Compose select its workspace image, otherwise keeps the harness
+    image for the solver, or the solver image for a separate verifier.
+    A declared verifier environment without an image implies
+    a dedicated build only when the resolved definition contains one.
     """
     if image:
         return image
-    if (task_dir / "environment" / "Dockerfile").exists():
+    compose = task_dir / "environment" / "docker-compose.yaml"
+    if not verifier and compose.is_file():
+        import yaml
+
+        main = yaml.safe_load(compose.read_text())["services"].get("main", {})
+        if (
+            main.get("image")
+            or "build" in main
+            or (not ignore_dockerfile and (compose.parent / "Dockerfile").is_file())
+        ):
+            return None
+    section = "verifier.environment" if verifier else "environment"
+    dockerfile = "tests/Dockerfile" if verifier else "environment/Dockerfile"
+    if verifier and not (task_dir / dockerfile).is_file():
+        dockerfile = "tests/docker-compose.yaml"
+    if verifier or (task_dir / dockerfile).exists():
         if ignore_dockerfile:
+            if verifier:
+                logger.warning(
+                    "%s: [%s] names no docker_image — grading in the agent's "
+                    "image rather than building %s, so the verifier runs somewhere "
+                    "the task never declared",
+                    task_dir.name,
+                    section,
+                    dockerfile,
+                )
             return None
         raise ValueError(
-            f"{task_dir.name}: environment is a Dockerfile, not a pullable "
-            "[environment].docker_image — building Dockerfiles isn't supported, so this "
+            f"{task_dir.name}: [{section}] needs a pullable docker_image instead of "
+            f"building {dockerfile} — building Dockerfiles isn't supported, so this "
             "task can't run (it would otherwise score against the wrong default image). "
-            "Pass --env.taskset.ignore-dockerfile to run it on the harness runtime's image instead."
+            "Pass --env.taskset.ignore-dockerfile to load it with a fallback image, "
+            "then override the task's image or verifier_image with a pre-built image."
         )
     if require_image:
         raise ValueError(
-            f"{task_dir.name}: no [environment].docker_image and require_image=True"
+            f"{task_dir.name}: no [{section}].docker_image and require_image=True"
         )
     return None
 
@@ -547,17 +822,44 @@ def resolve_image(
 def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborData:
     # Harbor is optional, so imports stay deferred until a Harbor task loads.
     from harbor.environments.definition import should_upload_environment_dir
-    from harbor.models.task.config import NetworkMode
     from harbor.models.task.task import Task as HarborModelTask
+    from harbor.models.task.verifier_mode import resolve_verifier_environment_definition
 
     harbor_task = HarborModelTask(task_dir)
     parsed = harbor_task.config
+    if parsed.steps:
+        raise ValueError(
+            f"{task_dir.name}: multi-step Harbor tasks are not supported; "
+            "select single-step tasks with --taskset.tasks"
+        )
     artifacts, hooks, verifier = parse_verifier_extras(task_dir, parsed, harbor_config)
     environment = parsed.environment
+    image = resolve_image(
+        task_dir,
+        environment.docker_image,
+        harbor_config.require_image,
+        harbor_config.ignore_dockerfile,
+    )
+    definition = (
+        resolve_verifier_environment_definition(parsed, harbor_task.paths)
+        if verifier is not None
+        else None
+    )
+    verifier_image = (
+        resolve_image(
+            task_dir,
+            definition.config.docker_image,
+            require_image=True,
+            ignore_dockerfile=harbor_config.ignore_dockerfile,
+            verifier=True,
+        )
+        if definition is not None and definition.bundled_tests
+        else None
+    )
     environment_dir = task_dir / "environment"
     upload_environment = should_upload_environment_dir(
         environment_dir,
-        docker_image=environment.docker_image,
+        docker_image=image,
     )
     network = parsed.agent.explicit_phase_policy() or environment.resolve_baseline()
     task, meta = parsed.task, parsed.metadata
@@ -581,21 +883,18 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         )
     return HarborData(
         idx=idx,
+        scoring=ScoringConfig(
+            mode="isolated" if verifier is not None else "shared",
+            network=None if verifier is not None else shared_grading_network(parsed),
+        ),
+        artifact_max_bytes=harbor_config.artifact_max_bytes,
         name=harbor_task.name,
         description=task.description if task else None,
         prompt=harbor_task.instruction.strip(),
-        image=resolve_image(
-            task_dir,
-            environment.docker_image,
-            harbor_config.require_image,
-            harbor_config.ignore_dockerfile,
-        ),
+        image=image,
         workdir=environment.workdir,
-        network_allow=(
-            ["*"]
-            if network.network_mode == NetworkMode.PUBLIC
-            else list(network.allowed_hosts)
-        ),
+        agent_user=None if parsed.agent.user is None else str(parsed.agent.user),
+        network=harbor_network(network),
         timeout=TaskTimeout(
             agent=agent_timeout * harbor_config.timeout_multiplier
             if agent_timeout is not None
@@ -611,10 +910,13 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         category=meta.get("category"),
         tags=meta.get("tags", []),
         task_dir=str(task_dir),
+        compose_build_dockerfile=not harbor_config.ignore_dockerfile,
         upload_environment=upload_environment,
+        skills=[{"runtime": environment.skills_dir}] if environment.skills_dir else [],
         **environment.model_dump(
             include={"env", "healthcheck", "mcp_servers"}, mode="json"
         ),
+        verifier_image=verifier_image,
         verifier_env=parsed.verifier.env,
         artifacts=artifacts,
         collect=hooks,
@@ -624,7 +926,7 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
 
 def parse_verifier_extras(
     task_dir: Path, parsed, harbor_config: HarborConfig
-) -> tuple[list[Artifact], list[CollectHook], VerifierConfig | None]:
+) -> tuple[list[HarborArtifact], list[CollectHook], VerifierConfig | None]:
     """Harbor's `artifacts`, `[[verifier.collect]]` blocks, and verifier environment,
     narrowed to what verifiers' verifier-runtime integration can honor.
 
@@ -633,7 +935,6 @@ def parse_verifier_extras(
     Prepending it would make it an explicitly declared entry, and declared entries are
     required — which would fail every task that never writes there.
     """
-    from harbor.constants import MAIN_SERVICE_NAME
     from harbor.models.task.artifacts import (
         effective_artifact_service,
         normalize_artifact_entries,
@@ -643,20 +944,13 @@ def parse_verifier_extras(
     if verifier.user is not None:
         raise ValueError(f"{task_dir.name}: [verifier].user is not supported")
 
-    artifacts: list[Artifact] = []
+    artifacts: list[HarborArtifact] = []
     for entry in normalize_artifact_entries(parsed.artifacts):
-        if effective_artifact_service(entry) != MAIN_SERVICE_NAME:
-            raise ValueError(
-                f"{task_dir.name}: artifact {entry.source!r} targets additional "
-                f"service {entry.service!r}; verifiers currently supports artifacts "
-                "from the main service only"
-            )
-        # `destination` positions a file in Harbor's host trial directory. Verifiers has
-        # no such directory (the trace is the record) and Harbor never lets destination
-        # affect verifier-side placement, so it cannot change any grading outcome.
         artifacts.append(
-            Artifact(
+            HarborArtifact(
                 source=entry.source,
+                destination=entry.destination,
+                service=effective_artifact_service(entry),
                 exclude=list(entry.exclude or []),
                 required=False,
             )
@@ -664,18 +958,29 @@ def parse_verifier_extras(
 
     hooks: list[CollectHook] = []
     for hook in verifier.collect:
-        if hook.service != MAIN_SERVICE_NAME:
-            raise ValueError(
-                f"{task_dir.name}: collect hook targets additional service "
-                f"{hook.service!r}; verifiers currently supports collect hooks for "
-                "the main service only"
-            )
         if hook.user is not None:
             raise ValueError(
                 f"{task_dir.name}: collect hook `user` is not supported "
                 "(commands run as the runtime's default user)"
             )
-        hooks.append(CollectHook(command=hook.command, timeout_sec=hook.timeout_sec))
+        hooks.append(
+            CollectHook(
+                command=hook.command, timeout_sec=hook.timeout_sec, service=hook.service
+            )
+        )
+    services = {entry.service for entry in (*artifacts, *hooks)} - {"main"}
+    if services:
+        compose = task_dir / "environment" / "docker-compose.yaml"
+        declared: set[str] = set()
+        if compose.is_file():
+            import yaml
+
+            declared = set(yaml.safe_load(compose.read_text())["services"])
+        if missing := services - declared:
+            raise ValueError(
+                f"{task_dir.name}: artifacts or collect hooks target services "
+                f"{sorted(missing)} that environment/docker-compose.yaml does not declare"
+            )
 
     return artifacts, hooks, parse_verifier_environment(task_dir, parsed, harbor_config)
 
@@ -688,14 +993,15 @@ def parse_verifier_environment(
     Harbor resolves `[verifier.environment]` if declared, else a deep copy of
     `[environment]` — so a mode-only `separate` lands on the task's own image and needs
     nothing but a second box. A declared environment is the case that can name a
-    different image, and the case that can name none at all: there Harbor builds
-    `tests/Dockerfile`, which verifiers never does.
+    different image or only override resources. Image selection is resolved separately
+    by Harbor: verifier image, tests build definition, then the agent environment.
     """
-    from harbor.models.task.config import NetworkMode, TaskOS
+    from harbor.models.task.config import TaskOS
+    from harbor.models.task.paths import TaskPaths
     from harbor.models.task.verifier_mode import (
         VerifierEnvironmentMode,
-        resolve_effective_verifier_env_config,
         resolve_task_verifier_mode,
+        resolve_verifier_environment_definition,
     )
 
     if resolve_task_verifier_mode(parsed) != VerifierEnvironmentMode.SEPARATE:
@@ -708,30 +1014,12 @@ def parse_verifier_environment(
         )
         return None
 
-    environment = resolve_effective_verifier_env_config(parsed, None)
-    if environment is None:  # unreachable while the mode is SEPARATE
+    definition = resolve_verifier_environment_definition(parsed, TaskPaths(task_dir))
+    if definition is None:  # unreachable while the mode is SEPARATE
         raise ValueError(f"{task_dir.name}: separate verifier resolved no environment")
+    environment = definition.config
     declared = parsed.verifier.environment is not None
-
-    if declared and environment.docker_image is None:
-        if not harbor_config.ignore_dockerfile:
-            raise ValueError(
-                f"{task_dir.name}: [verifier.environment] names no docker_image, so "
-                "Harbor would build the verifier image from tests/Dockerfile. Verifiers "
-                "pulls images and never builds them: build and push it yourself (e.g. "
-                "`prime images push`) and set [verifier.environment].docker_image to the "
-                "resulting ref, or pass --taskset.ignore-dockerfile to grade in the "
-                "agent's image instead."
-            )
-        logger.warning(
-            "%s: [verifier.environment] names no docker_image — grading in the agent's "
-            "image rather than building tests/Dockerfile, so the verifier runs somewhere "
-            "the task never declared",
-            task_dir.name,
-        )
-    unsupported = [
-        field for field in ("skills_dir", "tpu") if getattr(environment, field, None)
-    ]
+    unsupported = [field for field in ("tpu",) if getattr(environment, field, None)]
     if environment.os != TaskOS.LINUX or unsupported:
         raise ValueError(
             f"{task_dir.name}: verifier environment declares "
@@ -741,7 +1029,6 @@ def parse_verifier_environment(
 
     network = parsed.verifier.explicit_phase_policy() or environment.resolve_baseline()
     return VerifierConfig(
-        image=environment.docker_image if declared else None,
         # A declared environment states its own resources; what it leaves out is the
         # run's default, not the agent task's. A fresh copy is the task's environment,
         # so it keeps whatever the agent box resolved to.
@@ -751,26 +1038,17 @@ def parse_verifier_environment(
             else TaskResources()
         ),
         workdir=environment.workdir if declared else None,
-        **environment.model_dump(include={"env", "healthcheck"}, mode="json"),
-        fresh_copy=not declared,
-        network_allow=(
-            ["*"]
-            if network.network_mode == NetworkMode.PUBLIC
-            else list(network.allowed_hosts)
+        **environment.model_dump(include={"env"}, mode="json"),
+        # An agent service healthcheck does not apply to a separate grader image.
+        healthcheck=(
+            environment.healthcheck.model_dump(mode="json")
+            if environment.healthcheck is not None
+            and (declared or not definition.bundled_tests)
+            else None
         ),
+        fresh_copy=not declared,
+        network=harbor_network(network),
     )
-
-
-def resolve_env(values: dict[str, str]) -> dict[str, str]:
-    """Resolve templates at execution time so host secrets are never serialized."""
-    if not values:
-        return {}
-
-    # Harbor is an optional dependency, so importing this module must still work
-    # for users who do not install the Harbor extra.
-    from harbor.utils.env import resolve_env_vars
-
-    return resolve_env_vars(values)
 
 
 # Downloaded task directories are immutable. Cache the current task's environment
@@ -790,10 +1068,7 @@ class HarborTaskset(Taskset[HarborTask, HarborConfig]):
         task_dirs = [
             toml_path.parent
             for toml_path in sorted(root.rglob("task.toml"))
-            if (toml_path.parent / "instruction.md").is_file()
-            and (
-                self.config.tasks is None or toml_path.parent.name in self.config.tasks
-            )
+            if (self.config.tasks is None or toml_path.parent.name in self.config.tasks)
         ]
         if not task_dirs:
             raise ValueError(f"no harbor tasks found in {root}")

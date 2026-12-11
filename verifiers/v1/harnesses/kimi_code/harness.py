@@ -1,67 +1,75 @@
 """Run Kimi Code's native ACP server against interception."""
 
-import logging
+import tomllib
 from typing import Literal
 
 import tomli_w
 
 from verifiers.v1.acp import ACPConfig, ACPHarness
 from verifiers.v1.clients import ModelContext
-from verifiers.v1.configs.harness import HarnessConfig, PinnedVersion
-from verifiers.v1.harnesses.utils.install import ensure_installed
+from verifiers.v1.configs.harness import DialectName, HarnessConfig, PinnedVersion
+from verifiers.v1.harnesses.node import NODE_BIN_DIR, ensure_node
+from verifiers.v1.harnesses.utils.install import ensure_installed, remove_dir
+from verifiers.v1.harnesses.utils.replay import drop_blank_text
 from verifiers.v1.runtimes import Runtime
 from verifiers.v1.task import TaskData
 from verifiers.v1.trace import Trace
+from verifiers.v1.types import Message
+from verifiers.v1.utils.logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
-BINARY = "/tmp/vf-kimi-code/bin/kimi"
+KIMI_DIR = "/var/tmp/vf-kimi-code"
+KIMI_BIN = f"{KIMI_DIR}/node_modules/.bin/kimi"
 KIMI_HOME = ".vf-kimi-code"
-ACP_COMMAND = [BINARY, "acp"]
-SKILLS_DIR = f"{KIMI_HOME}/skills"
+ACP_COMMAND = [f"{NODE_BIN_DIR}/node", KIMI_BIN, "acp"]
 
+# From npm rather than Kimi's installer: code.kimi.com sits behind a WAF that drops
+# traffic from some sandbox providers' datacenter ranges (prime's among them).
 INSTALL = r"""
 set -e
-bin="/tmp/vf-kimi-code/bin/kimi"
-if [ -x "$bin" ] && [ "$("$bin" --version 2>/dev/null)" = "{version}" ]; then
-    exit 0
+packages=/var/tmp/vf-kimi-code
+export PATH="/var/tmp/vf-node/bin:$PATH"
+if [ "$(cat "$packages/.version" 2>/dev/null)" != "$AGENT_KIMI_VERSION" ]; then
+    npm install --prefix "$packages" --ignore-scripts --no-audit --no-fund --omit=dev \
+        "@moonshot-ai/kimi-code@$AGENT_KIMI_VERSION" >/dev/null
+    printf %s "$AGENT_KIMI_VERSION" > "$packages/.version"
 fi
-command -v curl >/dev/null || { apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null; }
-installer=/tmp/vf-kimi-code-install.sh
-curl -fsSL https://code.kimi.com/kimi-code/install.sh -o "$installer"
-env \
-    KIMI_VERSION="{version}" \
-    KIMI_INSTALL_DIR=/tmp/vf-kimi-code \
-    KIMI_NO_MODIFY_PATH=1 \
-    bash "$installer"
 """
 
 
 class KimiCodeHarnessConfig(HarnessConfig):
-    version: PinnedVersion = "0.36.0"
+    version: PinnedVersion = "2.6.3"
     """Kimi Code release to install, pinned for reproducibility."""
-    transport: Literal["chat_completions", "responses", "anthropic_messages"] = (
-        "chat_completions"
-    )
-    """Model API transport."""
+    dialect: Literal[
+        "chat_completions",
+        "responses",
+        "anthropic_messages",
+        "gemini_generate_content",
+    ] = "chat_completions"
 
 
 class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
     APPENDS_SYSTEM_PROMPT = True
     SUPPORTS_MCP = True
     SUPPORTS_SKILLS = True
+    SUPPORTS_TOOL_INTERCEPTION = True
+
+    # Kimi Code drops whitespace-only assistant text when it stores a step, so every
+    # transport replays it without. Recheck on version bumps:
+    # https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.6.3/packages/agent-core-v2/src/human/llm/policy/settle.ts#L26
+    # https://github.com/MoonshotAI/kimi-code/blob/@moonshot-ai/kimi-code@2.6.3/packages/agent-core-v2/src/human/llm/message.ts#L162-L169
+    def replay_view(self, message: Message, dialect: DialectName | None) -> Message:
+        return drop_blank_text(message)
 
     async def setup(self, runtime: Runtime) -> None:
-        await self.install_skills(runtime, SKILLS_DIR)
-        logger.info(
-            "kimi-code: ensuring Kimi Code %s is installed", self.config.version
-        )
-        script = INSTALL.replace("{version}", self.config.version)
+        await ensure_node(runtime)
+        logger.debug("Ensuring Kimi Code %s is installed", self.config.version)
         await ensure_installed(
             runtime,
-            directory="/tmp/vf-kimi-code",
-            install=script,
-            env={},
+            directory=KIMI_DIR,
+            install=INSTALL,
+            env={"AGENT_KIMI_VERSION": self.config.version},
             label="Kimi Code",
         )
         await super().setup(runtime)
@@ -77,18 +85,21 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
         data: TaskData,
     ) -> ACPConfig:
         kimi_home = f"{KIMI_HOME}/{trace.id}"
+        skills_dir = f"{kimi_home}/skills"
+        await self.install_skills(runtime, skills_dir)
         provider_type = {
             "chat_completions": "openai",
             "responses": "openai_responses",
             "anthropic_messages": "anthropic",
-        }[self.config.transport]
+            "gemini_generate_content": "google-genai",
+        }[self.config.dialect]
         base_url = (
             endpoint.removesuffix("/v1")
-            if self.config.transport == "anthropic_messages"
+            if self.config.dialect in ("anthropic_messages", "gemini_generate_content")
             else endpoint
         )
         config = {
-            "extra_skill_dirs": [SKILLS_DIR] if self.config.skills else [],
+            "extra_skill_dirs": [skills_dir] if self.config.skills else [],
             **(
                 {
                     "permission": {
@@ -97,7 +108,7 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
                                 "decision": "deny",
                                 "scope": "user",
                                 "pattern": tool,
-                                "reason": "Disabled by Verifiers harness configuration.",
+                                "reason": "Disabled by the current configuration.",
                             }
                             for tool in self.config.disabled_tools
                         ]
@@ -125,3 +136,18 @@ class KimiCodeHarness(ACPHarness[KimiCodeHarnessConfig]):
             prompt=prompt,
             system_prompt=system_prompt,
         )
+
+    async def cleanup(self, trace: Trace, runtime: Runtime) -> None:
+        await remove_dir(runtime, f"{KIMI_HOME}/{trace.id}", "Kimi Code state")
+
+    async def gate_tools(
+        self, config: ACPConfig, runtime: Runtime, url: str, secret: str
+    ) -> None:
+        # An `ask` rule for every tool routes each call through Kimi's approval bridge,
+        # which its ACP server turns into a permission request for the runner.
+        path = f"{config.env['KIMI_CODE_HOME']}/config.toml"
+        settings = tomllib.loads((await runtime.read(path)).decode())
+        settings.setdefault("permission", {}).setdefault("rules", []).append(
+            {"decision": "ask", "scope": "user", "pattern": "*"}
+        )
+        await runtime.write(path, tomli_w.dumps(settings).encode())

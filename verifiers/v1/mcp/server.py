@@ -6,7 +6,6 @@ import functools
 import hashlib
 import hmac
 import inspect
-import logging
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar
@@ -15,15 +14,17 @@ from urllib.parse import parse_qs
 from pydantic import TypeAdapter, ValidationError
 from pydantic_config import BaseConfig
 
+from verifiers.v1.interception.relay import read_route
 from verifiers.v1.state import State, StateT, state_cls
 from verifiers.v1.utils.generic import concrete_type
+from verifiers.v1.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from httpx import AsyncClient, Response
     from mcp.server.mcpserver import MCPServer
 
 ConfigT = TypeVar("ConfigT", bound=BaseConfig)
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # State calls may cross a tunnel, so allow transient startup failures without hanging forever.
 STATE_TIMEOUT = 30.0  # seconds per request
@@ -84,6 +85,8 @@ async def _channel_request(
 STATE_URL_PARAM = "vf_state_url"
 STATE_ROUTE_PARAM = "vf_state_route"
 STATE_SIGNATURE_PARAM = "vf_state_signature"
+STATE_TOKEN = "state"
+"""The token of a state channel's route config (`VF_STATE_FILE`): its secret."""
 
 
 def state_signature(secret: str, url: str, route: str) -> str:
@@ -148,9 +151,14 @@ class ServerBase(Generic[ConfigT, StateT]):
         return current if current is not None else self._inert_state  # type: ignore[return-value]
 
     def _state_channel(self) -> tuple[str | None, str, str | None]:
-        """Use an env channel, or authenticate the exact coordinates of a shared call."""
+        """Use an env channel, or authenticate the exact coordinates of a shared call.
+        A channel file replaces the env channel: a host that continues this server from
+        a memory snapshot rewrites it, as it moves a relay (`write_route`)."""
         url = os.environ.get("VF_STATE_URL")
         secret = os.environ.get("VF_STATE_SECRET", "")
+        if path := os.environ.get("VF_STATE_FILE"):
+            url, tokens = read_route(path)
+            secret = tokens[STATE_TOKEN]
         if url:
             return url, secret, None
         shared_url = _request_query(STATE_URL_PARAM)
@@ -176,9 +184,7 @@ class ServerBase(Generic[ConfigT, StateT]):
         try:
             return self._state_adapter.validate_json(response.content)
         except ValidationError as e:
-            logger.warning(
-                "state pull rejected for %s: %s", self._state_cls.__name__, e
-            )
+            logger.warning("Rejected pulled %s state - %s", self._state_cls.__name__, e)
             raise
 
     async def _push_state(self, before: bytes) -> None:
@@ -233,17 +239,27 @@ class ServerBase(Generic[ConfigT, StateT]):
             token = _call_state.set(state)
             try:
                 before = self._state_adapter.dump_json(state) if sync_state else None
-                result = fn(*args, **kwargs)
-                if inspect.isawaitable(result):
-                    result = await result
+                try:
+                    result = fn(*args, **kwargs)
+                    if inspect.isawaitable(result):
+                        result = await result
+                except Exception as e:
+                    from mcp.server.mcpserver.exceptions import ToolError
+                    from mcp.shared.exceptions import MCPError
+
+                    if isinstance(e, (ToolError, MCPError)):
+                        raise
+                    # MCPServer withholds an unexpected exception's text from the client, but
+                    # tools raise to tell the model what went wrong.
+                    raise ToolError(str(e)) from e
                 if before is not None:
                     await self._push_state(before)
                 return result
             finally:
                 _call_state.reset(token)
 
-        # MCPServer must advertise the wrapped tool's parameters, not `*args, **kwargs`.
-        wrapper.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
+        # Drop any copied __signature__ so inspect resolves the bound tool via __wrapped__.
+        wrapper.__dict__.pop("__signature__", None)
         return wrapper
 
     @property
@@ -278,8 +294,12 @@ class ServerBase(Generic[ConfigT, StateT]):
         host = os.environ.get("MCP_HOST", "127.0.0.1")
         # Remote runtimes require their forwarded port; local servers let the OS choose. Report it
         # before setup so an expensive setup does not block port discovery.
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # Pass IPPROTO_TCP and set TCP_NODELAY explicitly: CPython's asyncio._set_nodelay
+        # checks `sock.proto == IPPROTO_TCP`, which skips default proto=0 pre-bound sockets and
+        # triggers a 40ms Nagle + delayed-ACK stall on uvicorn's split header/body writes.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.bind((host, int(os.environ.get("MCP_PORT", "0"))))
         port_file = os.environ.get("MCP_PORT_FILE")
         if port_file:
@@ -288,6 +308,9 @@ class ServerBase(Generic[ConfigT, StateT]):
         async def serve() -> None:
             import httpx
             from mcp.server.transport_security import TransportSecuritySettings
+            from starlette.responses import PlainTextResponse
+
+            from verifiers.v1.interception.tunnel.base import HEALTH_PATH
 
             try:
                 async with (
@@ -307,8 +330,12 @@ class ServerBase(Generic[ConfigT, StateT]):
                         version=__version__,
                     )
                     self.register(mcp)
-                    # Modern HTTP is inherently sessionless. Keep the legacy leg stateless too so
-                    # older agent clients can use the same reconnect-per-call endpoint.
+
+                    @mcp.custom_route(HEALTH_PATH, methods=["GET"])
+                    async def health(_request):
+                        # See HEALTH_PATH.
+                        return PlainTextResponse("ok", headers={"Connection": "close"})
+
                     mcp_app = mcp.streamable_http_app(
                         json_response=True,
                         stateless_http=True,
