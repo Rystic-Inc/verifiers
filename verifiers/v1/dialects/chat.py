@@ -1,9 +1,8 @@
 """The OpenAI chat-completions dialect.
 
 Translates the OpenAI chat-completions wire format into vf types: requests (`parse_request`)
-and responses (`parse_response`). Reasoning extraction mirrors the v0 chat client's
-`parse_reasoning_content` — providers expose the model's reasoning under different keys, so
-read them in the same precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
+and responses (`parse_response`). Providers expose the model's reasoning under different keys,
+read in precedence (`reasoning` / `reasoning_content` / `reasoning_details`).
 """
 
 import json
@@ -18,14 +17,16 @@ from openai.types.chat import ChatCompletion
 from openai.types.chat.chat_completion import Choice
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.base import (
     Dialect,
     RawRequest,
+    RequestFilter,
     StreamParser,
     append_user_notice,
-    blocked_url,
     parse_sse_event,
 )
+from verifiers.v1.errors import ProviderError
 from verifiers.v1.types import (
     AssistantMessage,
     FinishReason,
@@ -33,8 +34,6 @@ from verifiers.v1.types import (
     Messages,
     Request,
     Response,
-    Sampling,
-    SamplingConfig,
     SystemMessage,
     Tool,
     ToolCall,
@@ -66,9 +65,48 @@ _CLIENT_TOOL_TYPES = ("function", "custom")
 _SAFE_CONTENT_TYPES = ("text", "refusal", "input_audio", "image_url", "file")
 
 
-# Providers name the model's reasoning differently; read them in the v0 client's precedence.
-# `reasoning` (vLLM / Together / OpenRouter), `reasoning_content` (DeepSeek / Qwen / SGLang /
-# Fireworks / Kimi), `reasoning_details` (OpenRouter / MiniMax).
+class ChatRequestFilter(RequestFilter):
+    def tool(self, tool, path: str) -> dict | None:
+        if (
+            isinstance(tool, dict)
+            and tool.get("type", "function") in _CLIENT_TOOL_TYPES
+        ):
+            return tool
+        self.capabilities.append(f"{path}.type")
+        return None
+
+    def blocked(self, value, path: str) -> str | None:
+        # Chat content parts are flat; nested lists and non-object parts are invalid.
+        kind = value.get("type") if isinstance(value, dict) else None
+        if kind not in _SAFE_CONTENT_TYPES:
+            return f"{path}.type"
+        if kind == "image_url":
+            image = value.get("image_url") or {}
+            url = image.get("url") if isinstance(image, dict) else image
+            if self.blocked_url(url):
+                return f"{path}.image_url.url"
+        if kind == "file":
+            file = value.get("file")
+            if not isinstance(file, dict):
+                return f"{path}.file"
+            if file.get("file_id"):
+                return f"{path}.file.file_id"
+            data = file.get("file_data")
+            if data is None:
+                return None
+            if not isinstance(data, str):
+                return f"{path}.file.file_data"
+            try:
+                parsed = urlsplit(data)
+            except ValueError:
+                return f"{path}.file.file_data"
+            if (parsed.scheme or parsed.netloc) and self.blocked_url(data):
+                return f"{path}.file.file_data"
+        return None
+
+
+# Providers name the model's reasoning differently: `reasoning` (vLLM / Together / OpenRouter),
+# `reasoning_content` (DeepSeek / Qwen / SGLang / Fireworks / Kimi), `reasoning_details` (OpenRouter / MiniMax).
 REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
 
 
@@ -122,6 +160,7 @@ def parse_message(raw: dict) -> Message:
                     id=call["id"],
                     type=kind,
                     name=native["name"],
+                    namespace=native.get("namespace"),
                     arguments=native["input" if kind == "custom" else "arguments"],
                 )
             )
@@ -135,26 +174,29 @@ def parse_message(raw: dict) -> Message:
 
 
 def parse_tools(raw: list[dict] | None) -> list[Tool] | None:
-    # `or None` so a tools array with no function entries (e.g. only `custom`/built-in
-    # tools) parses to None, not [] — the same contract as the anthropic/responses
-    # dialects, and what keeps an empty parse from clearing `Trace.tools`.
-    if not raw:
-        return None
-    return [
-        Tool(
-            name=t["function"]["name"],
-            description=t["function"].get("description", ""),
-            parameters=t["function"].get("parameters", {}),
-            strict=t["function"].get("strict"),
+    tools = []
+    for declaration in raw or []:
+        kind = declaration.get("type", "function")
+        tool = declaration.get(kind, declaration)
+        if kind == "mcp":
+            tool = {
+                key: value
+                for key, value in tool.items()
+                if key.lower() not in ("authorization", "headers")
+            }
+        tools.append(
+            Tool.model_validate(
+                tool
+                | {
+                    "type": kind,
+                    "name": tool.get("name") or tool.get("server_label") or kind,
+                }
+            )
         )
-        for t in raw
-        if t.get("type", "function") == "function"
-    ] or None
+    return tools or None
 
 
-# --- vf -> chat wire ----------------------------------------------------------
-# `message_to_wire` (chat-only): used by the bash harness (a Messages prompt) and the train
-# client (its generate request). The proxy preserves its parsed native JSON independently and
+# `message_to_wire` (chat-only): the proxy preserves its parsed native JSON independently and
 # does not use this serializer.
 
 
@@ -184,6 +226,7 @@ def message_to_wire(message: Message) -> dict:
                     "type": call.type,
                     call.type: {
                         "name": call.name,
+                        **({"namespace": call.namespace} if call.namespace else {}),
                         "input"
                         if call.type == "custom"
                         else "arguments": call.arguments,
@@ -246,6 +289,15 @@ class ChatStreamParser(StreamParser):
         chunk = parse_sse_event(raw)
         if chunk is None:
             return
+        # A provider fails a stream mid-way with a chunk carrying `error` (which the OpenAI
+        # SDK raises on) and/or finishing with "error": fail the turn, not a partial reply.
+        error = chunk.get("error")
+        if error or any(
+            choice.get("finish_reason") == "error"
+            for choice in chunk.get("choices") or []
+        ):
+            message = error.get("message") if isinstance(error, dict) else error
+            raise ProviderError(f"upstream stream failed: {message or 'unknown error'}")
         if self.head is None:
             self.head = chunk
         self.usage = chunk.get("usage") or self.usage
@@ -302,8 +354,9 @@ class ChatStreamParser(StreamParser):
                 slot["type"] = kind
                 native = slot.setdefault(kind, {"name": ""})
                 delta_native = tool_call.get(kind) or {}
-                if delta_native.get("name"):
-                    native["name"] = delta_native["name"]
+                for field in ("name", "namespace"):
+                    if delta_native.get(field):
+                        native[field] = delta_native[field]
                 input_field = "input" if kind == "custom" else "arguments"
                 self.tool_inputs.setdefault(index, []).append(
                     delta_native.get(input_field) or ""
@@ -349,6 +402,7 @@ class ChatStreamParser(StreamParser):
 
 
 class ChatDialect(Dialect[ChatCompletion]):
+    name = "chat_completions"
     sampling_fields = frozenset(
         {
             "temperature",
@@ -374,7 +428,7 @@ class ChatDialect(Dialect[ChatCompletion]):
             "extra_body",
         }
     )
-    routes = ("/v1/chat/completions",)
+    routes = ("/v1/chat/completions", "/chat/completions")
     upstream_path = "/chat/completions"
     response_type = ModdedChatCompletion
 
@@ -382,7 +436,8 @@ class ChatDialect(Dialect[ChatCompletion]):
         self, body: RawRequest, policy: NetworkPolicyConfig
     ) -> tuple[RawRequest, list[str]]:
         mediated = body
-        capabilities: list[str] = []
+        request_filter = ChatRequestFilter(policy)
+        capabilities = request_filter.capabilities
 
         if mediated.pop("web_search_options", None) is not None:
             capabilities.append("web_search_options")
@@ -401,18 +456,7 @@ class ChatDialect(Dialect[ChatCompletion]):
                 ] or ["text"]
 
         raw_tools = mediated.get("tools")
-        tool_items = raw_tools if isinstance(raw_tools, list) else []
-        if raw_tools is not None and not isinstance(raw_tools, list):
-            capabilities.append("tools")
-        tools = []
-        for index, tool in enumerate(tool_items):
-            if (
-                isinstance(tool, dict)
-                and tool.get("type", "function") in _CLIENT_TOOL_TYPES
-            ):
-                tools.append(tool)
-            else:
-                capabilities.append(f"tools[{index}].type")
+        tools = request_filter.tools(raw_tools)
         if "tools" in mediated:
             mediated["tools"] = tools
 
@@ -459,53 +503,37 @@ class ChatDialect(Dialect[ChatCompletion]):
             content = message.get("content")
             if not isinstance(content, list):
                 continue
-            safe_content = []
-            for part_index, part in enumerate(content):
-                path = f"messages[{message_index}].content[{part_index}]"
-                capability = None
-                kind = part.get("type") if isinstance(part, dict) else None
-                if kind not in _SAFE_CONTENT_TYPES:
-                    capability = f"{path}.type"
-                elif kind == "image_url":
-                    image = part.get("image_url") or {}
-                    url = image.get("url") if isinstance(image, dict) else image
-                    if not isinstance(url, str) or blocked_url(url, policy):
-                        capability = f"{path}.image_url.url"
-                elif kind == "file":
-                    file = part.get("file")
-                    if not isinstance(file, dict):
-                        capability = f"{path}.file"
-                    elif file.get("file_id"):
-                        capability = f"{path}.file.file_id"
-                    else:
-                        file_data = file.get("file_data")
-                        if file_data is not None and not isinstance(file_data, str):
-                            capability = f"{path}.file.file_data"
-                        elif isinstance(file_data, str):
-                            try:
-                                parsed = urlsplit(file_data)
-                            except ValueError:
-                                capability = f"{path}.file.file_data"
-                            else:
-                                if (parsed.scheme or parsed.netloc) and blocked_url(
-                                    file_data, policy
-                                ):
-                                    capability = f"{path}.file.file_data"
-                if capability is None:
-                    safe_content.append(part)
-                else:
-                    capabilities.append(capability)
+            safe_content = request_filter.mediate(
+                content, f"messages[{message_index}].content"
+            )
             message["content"] = safe_content or ""
 
-        append_user_notice(mediated.setdefault("messages", []))
+        if capabilities:
+            append_user_notice(
+                mediated.setdefault("messages", []),
+                blocked_urls=request_filter.blocked_urls,
+            )
         return mediated, capabilities
 
-    def parse_request(self, body: RawRequest) -> Request:
+    def parse_request(
+        self, body: RawRequest, last: tuple[list, Messages] = ((), [])
+    ) -> Request:
+        """`last`: an earlier request's raw messages and their parse; the messages this one
+        begins with that are equal to its, as sent, are taken from it."""
         if body.get("n", 1) != 1:
             raise ValueError("chat completions require n=1")
         messages: Messages = []
         tool_names: dict[str, str] = {}
-        for raw in body.get("messages", []):
+        before, parsed = last
+        for index, raw in enumerate(body.get("messages", [])):
+            if index < len(before) and raw == before[index]:
+                message = parsed[index]
+                messages.append(message)
+                if isinstance(message, AssistantMessage):
+                    for call in message.tool_calls or []:
+                        tool_names[call.id] = call.name
+                continue
+            before = ()
             message = parse_message(raw)
             if isinstance(message, ToolMessage) and message.name is None:
                 name = tool_names.get(message.tool_call_id)
@@ -517,13 +545,13 @@ class ChatDialect(Dialect[ChatCompletion]):
                     tool_names[call.id] = call.name
         return Request(messages=messages, tools=parse_tools(body.get("tools")))
 
-    def parse_sampling(self, body: RawRequest) -> Sampling:
+    def parse_sampling(self, body: RawRequest) -> SamplingConfig:
         settings = {k: v for k, v in body.items() if k in self.sampling_fields}
         # Canonicalize the max-tokens alias; when both ride the wire (an eval override
         # on top of a harness's `max_completion_tokens`), the override wins.
         if (mct := settings.pop("max_completion_tokens", None)) is not None:
             settings.setdefault("max_tokens", mct)
-        return Sampling.model_validate(settings)
+        return SamplingConfig.model_validate(settings)
 
     def parse_response(self, response: ChatCompletion) -> Response:
         return response_from_wire(response)
@@ -572,12 +600,17 @@ class ChatDialect(Dialect[ChatCompletion]):
         return ChatStreamParser()
 
     def apply_overrides(
-        self, body: RawRequest, model: str, sampling: SamplingConfig
+        self,
+        body: RawRequest,
+        model: str,
+        sampling: SamplingConfig,
+        *,
+        authoritative: bool = True,
     ) -> RawRequest:
         # Preserve the program's native fields, overlaying only what the eval owns: the model and
         # the sampling knobs it set. The selected model is authoritative even if a permissive
         # sampling config carries an extra field named `model`.
-        overrides = sampling.wire_args()
+        overrides = sampling.model_dump(exclude_none=True)
         max_token_keys = {"max_tokens", "max_completion_tokens"}
         max_tokens_overridden = not max_token_keys.isdisjoint(overrides)
         steered = {

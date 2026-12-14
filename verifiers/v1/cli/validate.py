@@ -3,7 +3,7 @@
 import asyncio
 import contextlib
 import json
-import logging
+import os
 import shutil
 import sys
 import time
@@ -17,8 +17,7 @@ from pydantic_config import cli
 from pydantic_core import from_json
 
 import verifiers.v1 as vf
-from verifiers.v1.cli.dashboard import TaskProgress, validate_dashboard
-from verifiers.v1.cli.output import write_config
+from verifiers.v1.cli.output import output_path, write_config
 from verifiers.v1.cli.resolve import (
     extract_id,
     narrow_taskset_config,
@@ -26,33 +25,45 @@ from verifiers.v1.cli.resolve import (
     references_config_file,
     with_positional_taskset,
 )
-from verifiers.v1.cli.resume import distribute
 from verifiers.v1.configs.cli.validate import ValidateConfig
-from verifiers.v1.runtimes import make_runtime
+from verifiers.v1.errors import TaskError, boundary
+from verifiers.v1.grading import (
+    grade_task,
+    score_shared,
+    verifier_runtime,
+)
+from verifiers.v1.runtimes import make_backend
+from verifiers.v1.runtimes.deployment import Deployment
+from verifiers.v1.runtimes.private_network import tool_vms
 from verifiers.v1.state import state_cls
 from verifiers.v1.task import Task
 from verifiers.v1.trace import Trace, TraceTask
 from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.artifacts import collect
 from verifiers.v1.utils.compile import resolve_runtime_config
 from verifiers.v1.utils.decorators import invoke
+from verifiers.v1.utils.format import format_time
 from verifiers.v1.utils.interrupt import install_interrupt
-from verifiers.v1.utils.logging import setup_logging
+from verifiers.v1.utils.logging import get_logger, setup_logging
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 RESULTS_FILE = "results.jsonl"
 SUMMARY_FILE = "summary.json"
 LOG_FILE = "logs/validate.log"
 FINAL_VALUES = {"valid": True, "invalid": False, "unchecked": None}
 REASONS = ("valid", "invalid", "unchecked", "error", "timeout")
+SOLVED = 1.0
+"""An untouched task whose reward reaches this already passes: its noop check is
+invalid. Lower (partial) rewards are recorded but pass the check."""
 
 ResultRow = dict[str, Any]
 
 USAGE = (
-    "usage: uv run validate [<taskset-id>] [--only-setup | --only-gold] "
+    "usage: uv run vf-validate [<taskset-id>] [--only-setup | --only-gold | --only-noop] "
     "[-o <output-dir>] [--runtime.type subprocess] [options] [@ file.toml]\n"
-    "       uv run validate @ <run-dir>/configs/validate.json --resume   (re-run missing/errored/timed-out tasks)\n"
-    "       runs persisted gold and setup-only checks per task (no model)"
+    "       uv run vf-validate @ <run-dir>/configs/resolved/validate.json --resume   (re-run missing/errored/timed-out tasks)\n"
+    "       runs persisted gold and noop (untouched scoring) checks per task (no agent)"
 )
 
 
@@ -68,14 +79,9 @@ def validation_mode(config: ValidateConfig) -> str:
         return "gold"
     if config.only_setup:
         return "setup"
+    if config.only_noop:
+        return "noop"
     return "all"
-
-
-def output_path(config: ValidateConfig) -> Path:
-    """Where this run writes: `output_dir / run.dir` — the same grouping convention as
-    eval and training."""
-    assert config.run.dir is not None
-    return config.output_dir / config.run.dir
 
 
 def _write_rows(path: Path, rows: Sequence[ResultRow]) -> None:
@@ -92,24 +98,27 @@ def append_result(results_dir: Path, row: ResultRow) -> None:
         f.write(data + b"\n")
 
 
-def _is_final(row: object, key: str, mode: str) -> bool:
-    if not isinstance(row, dict):
-        return False
+def _is_final(row: ResultRow, mode: str) -> bool:
     reason = row.get("reason")
+    # A noop check records its untouched scoring; a row without it never scored.
+    noop = row.get("noop") if mode == "all" else row
     return (
-        row.get("task_key") == key
-        and row.get("mode") == mode
+        row.get("mode") == mode
+        and isinstance(reason, str)
         and reason in FINAL_VALUES
         and row.get("valid") is FINAL_VALUES[reason]
+        and (
+            mode in ("gold", "setup") or (isinstance(noop, dict) and "rewards" in noop)
+        )
     )
 
 
 def load_results(
     results_dir: Path, selected_keys: list[str], mode: str
-) -> tuple[list[ResultRow], dict[str, int]]:
-    """Keep final rows by eval task-content key; return counts owed per key."""
+) -> list[ResultRow]:
+    """Keep final rows by task hash, assigning each to one selected occurrence."""
     path = results_dir / RESULTS_FILE
-    targets = Counter(selected_keys)
+    remaining = Counter(selected_keys)
     good: dict[str, list[ResultRow]] = defaultdict(list)
     if path.exists():
         with path.open("rb") as f:
@@ -125,62 +134,65 @@ def load_results(
                 key = row.get("task_key")
                 if (
                     isinstance(key, str)
-                    and key in targets
-                    and len(good[key]) < targets[key]
-                    and _is_final(row, key, mode)
+                    and key in remaining
+                    and len(good[key]) < remaining[key]
+                    and _is_final(row, mode)
                 ):
                     good[key].append(row)
 
-    owed = {
-        key: target - len(good.get(key, []))
-        for key, target in targets.items()
-        if len(good.get(key, [])) < target
-    }
-    # Eval spreads debt over content-identical selected tasks in order. Assign the
-    # interchangeable kept rows to the remaining positions so reporting positions
-    # stay unique even when duplicate task content exists.
-    counts = distribute(selected_keys, owed, 1)
+    # Reserve the earliest occurrences for retries when selected tasks share a hash.
     rows = []
-    used = Counter()
-    for position, (key, count) in enumerate(zip(selected_keys, counts)):
-        if count:
-            continue
-        row = good[key][used[key]]
-        used[key] += 1
-        rows.append({**row, "task_position": position})
+    for position, key in enumerate(selected_keys):
+        saved = good.get(key)
+        if saved and len(saved) >= remaining[key]:
+            row = saved[len(saved) - remaining[key]]
+            row["task_position"] = position
+            rows.append(row)
+        remaining[key] -= 1
     _write_rows(path, rows)
-    return rows, owed
+    return rows
 
 
 def summarize(rows: Sequence[ResultRow], total: int, mode: str) -> dict[str, Any]:
-    counts = Counter(row.get("reason") for row in rows)
-    missing = max(0, total - len(rows))
-    outcomes = {reason: counts[reason] for reason in REASONS}
-    outcomes["missing"] = missing
-    checked = outcomes["valid"] + outcomes["invalid"]
-    rate_total = total - outcomes["unchecked"]
-    terminal = checked + outcomes["unchecked"]
+    """Seed the running summary from the rows retained on resume."""
+    outcomes = dict.fromkeys(REASONS, 0)
+    outcomes["missing"] = total
     summary: dict[str, Any] = {
         "mode": mode,
         "total": total,
-        "recorded": len(rows),
-        "terminal": terminal,
-        "owed": missing + outcomes["error"] + outcomes["timeout"],
+        "recorded": 0,
+        "terminal": 0,
+        "owed": total,
         "outcomes": outcomes,
-        "valid_rate": round(outcomes["valid"] / rate_total, 6) if checked else None,
+        "valid_rate": None,
     }
     if mode == "all":
-        checks: dict[str, dict[str, int]] = {}
-        for check in ("gold", "setup"):
-            check_counts = Counter(
-                row.get(check, {}).get("reason")
-                for row in rows
-                if isinstance(row.get(check), dict)
-            )
-            checks[check] = {reason: check_counts[reason] for reason in REASONS}
-            checks[check]["missing"] = missing
-        summary["checks"] = checks
+        summary["checks"] = {check: outcomes.copy() for check in ("gold", "noop")}
+    for row in rows:
+        _add_result(summary, row)
     return summary
+
+
+def _add_result(summary: dict[str, Any], row: ResultRow) -> None:
+    """Count one persisted result without scanning the previous rows."""
+    summary["recorded"] += 1
+    missing = max(0, summary["total"] - summary["recorded"])
+    outcomes = summary["outcomes"]
+    outcomes["missing"] = missing
+    if (reason := row.get("reason")) in REASONS:
+        outcomes[reason] += 1
+    for check, counts in summary.get("checks", {}).items():
+        counts["missing"] = missing
+        result = row.get(check)
+        if isinstance(result, dict) and (reason := result.get("reason")) in REASONS:
+            counts[reason] += 1
+    checked = outcomes["valid"] + outcomes["invalid"]
+    summary["terminal"] = checked + outcomes["unchecked"]
+    summary["owed"] = missing + outcomes["error"] + outcomes["timeout"]
+    if checked:
+        summary["valid_rate"] = round(
+            outcomes["valid"] / (summary["total"] - outcomes["unchecked"]), 6
+        )
 
 
 def write_summary(results_dir: Path, summary: Mapping[str, Any]) -> None:
@@ -188,12 +200,6 @@ def write_summary(results_dir: Path, summary: Mapping[str, Any]) -> None:
     tmp = path.with_suffix(f"{path.suffix}.tmp")
     tmp.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     tmp.replace(path)
-
-
-def save_run(config: ValidateConfig, results_dir: Path, total: int) -> None:
-    write_config(config, results_dir, "validate.json")
-    (results_dir / RESULTS_FILE).write_text("")
-    write_summary(results_dir, summarize([], total, validation_mode(config)))
 
 
 def _classify(valid: bool | None, exc: BaseException | None) -> str:
@@ -223,9 +229,70 @@ def _row(
     }
 
 
+async def _setup_only() -> bool:
+    """Setup completing is the whole check."""
+    return True
+
+
+async def _gold(task: Task, trace: Trace, runtime) -> bool | None:
+    """Apply and check the reference answer."""
+    return await invoke(task.validate, {"trace": trace, "runtime": runtime})
+
+
+async def _score_untouched(
+    task: Task, trace: Trace, runtime, deployment: Deployment, config: ValidateConfig
+) -> bool | None:
+    """Finalize and score the freshly set-up task exactly as a rollout would, with no
+    agent turn in between. Valid iff it does not already pass; `None` when the task
+    declares no reward to check."""
+    policy = task.scoring
+    isolated = policy.mode == "isolated"
+    grader = task.grading_task(runtime, scoring=policy)
+    grading_config = (
+        verifier_runtime(grader, runtime, config.runtime, policy) if isolated else None
+    )
+    if not isolated and policy.runtime is not None:
+        raise TaskError("verifier runtime overrides require isolated verification")
+    async with (
+        asyncio.timeout(task.data.timeout.finalize),
+        boundary(TaskError, "task finalize"),
+    ):
+        await invoke(
+            task.finalize,
+            {"trace": trace, "runtime": runtime, "deployment": deployment},
+        )
+        if isolated:
+            if not trace.state.artifacts:
+                trace.state.artifacts = await collect(
+                    runtime, task.data.artifacts, max_bytes=task.data.artifact_max_bytes
+                )
+            await deployment.stop_execution()
+            await task.finalize_services(
+                trace,
+                {name: deployment.target(name) for name in deployment.target_backends},
+            )
+    if isolated:
+        timeouts = task.data.timeout
+        if config.timeout.setup is not None:
+            timeouts = timeouts.model_copy(update={"setup": config.timeout.setup})
+        await grade_task(grader, trace, grading_config, timeouts, policy, deployment)
+    else:
+        async with asyncio.timeout(task.data.timeout.scoring):
+            await score_shared(
+                grader, trace, runtime, config.runtime, policy, deployment
+            )
+    if not trace.rewards:
+        return None
+    return trace.reward < SOLVED
+
+
+CHECKS = {"setup": _setup_only, "gold": _gold, "noop": _score_untouched}
+"""What each check runs after `Task.setup`, in the check's own fresh runtime."""
+
+
 async def _run_check(task: Task, config: ValidateConfig, mode: str) -> ResultRow:
     start = time.time()
-    runtime = make_runtime(
+    backend = make_backend(
         resolve_runtime_config(config.runtime, task),
         name=f"validate-{mode}-{task.data.idx}-{uuid4().hex[:8]}",
     )
@@ -236,12 +303,18 @@ async def _run_check(task: Task, config: ValidateConfig, mode: str) -> ResultRow
     )
     valid: bool | None = False
     exc = None
+    trace: Trace | None = None
+    deployment: Deployment | None = None
     try:
-        runtime.env = dict(task.runtime_env())
+        toolsets = task.toolsets(task.config)
+        deployment = backend.deploy(
+            spec=task.deployment_spec(),
+            tool_vms=tool_vms(toolsets, backend.config, borrowed=False),
+            env=task.runtime_env(),
+            config=config.deployment,
+        )
         trace = Trace(
-            task=TraceTask(
-                type=type(task).__name__, data=task.data, key=task.key, hash=task.hash
-            ),
+            task=TraceTask.from_task(task),
             state=state_cls(type(task))(),
             # No agent runs here — the info only records the runtime policy.
             agent=vf.AgentInfo(
@@ -250,26 +323,56 @@ async def _run_check(task: Task, config: ValidateConfig, mode: str) -> ResultRow
                 trainable=False,
             ),
         )
-        await runtime.start()
+        await deployment.start()
+        runtime = deployment.workspace
+        await runtime.backend.prepare_setup()
         await asyncio.wait_for(
-            invoke(task.setup, {"trace": trace, "runtime": runtime}),
+            invoke(
+                task.setup,
+                {"trace": trace, "runtime": runtime, "deployment": deployment},
+            ),
             setup_timeout,
         )
-        valid = (
-            await asyncio.wait_for(task.validate(runtime), config.timeout.total)
-            if mode == "gold"
-            else True
+        valid = await asyncio.wait_for(
+            invoke(
+                CHECKS[mode],
+                {
+                    "task": task,
+                    "trace": trace,
+                    "runtime": runtime,
+                    "deployment": deployment,
+                    "config": config,
+                },
+            ),
+            config.timeout.total,
         )
     except Exception as e:  # noqa: BLE001 - validation reports plugin failures per task
         exc = e
     finally:
         try:
-            await runtime.stop()
+            if deployment is not None:
+                await deployment.close()
+            else:
+                await backend.stop()
         except Exception:
             logger.warning(
                 "runtime teardown failed (task %s)", task.data.idx, exc_info=True
             )
-    return _row(task, mode, valid, exc, start)
+    row = _row(task, mode, valid, exc, start)
+    if mode == "noop":
+        rewards = trace.rewards if trace is not None else {}
+        row["reward"] = trace.reward if exc is None and rewards else None
+        row["rewards"] = {
+            name: reward.score if reward is not None else None
+            for name, reward in rewards.items()
+        }
+    return row
+
+
+def _describe(row: ResultRow) -> str | None:
+    if row["mode"] == "noop" and row["reason"] == "invalid":
+        return f"passes untouched (reward={row['reward']:g})"
+    return row["error"]
 
 
 def _all_reason(rows: list[ResultRow]) -> str:
@@ -287,7 +390,7 @@ def _all_reason(rows: list[ResultRow]) -> str:
 
 def _all_error(rows: list[ResultRow]) -> tuple[str | None, str | None]:
     failed = [row for row in rows if row["reason"] not in ("valid", "unchecked")]
-    parts = [f"{row['mode']}: {row['error'] or row['reason']}" for row in failed]
+    parts = [f"{row['mode']}: {_describe(row) or row['reason']}" for row in failed]
     error_types = {str(row["error_type"]) for row in failed if row["error_type"]}
     return ("; ".join(parts) or None, "+".join(sorted(error_types)) or None)
 
@@ -295,8 +398,8 @@ def _all_error(rows: list[ResultRow]) -> tuple[str | None, str | None]:
 async def _run_all(task: Task, config: ValidateConfig) -> ResultRow:
     start = time.time()
     gold = await _run_check(task, config, "gold")
-    setup = await _run_check(task, config, "setup")
-    rows = [gold, setup]
+    noop = await _run_check(task, config, "noop")
+    rows = [gold, noop]
     reason = _all_reason(rows)
     error, error_type = _all_error(rows)
     return {
@@ -309,7 +412,7 @@ async def _run_all(task: Task, config: ValidateConfig) -> ResultRow:
         "error": error,
         "error_type": error_type,
         "gold": gold,
-        "setup": setup,
+        "noop": noop,
     }
 
 
@@ -323,15 +426,12 @@ async def _validate_task(task: Task, config: ValidateConfig) -> ResultRow:
 
 
 async def run_validate(config: ValidateConfig) -> list[dict]:
-    taskset = vf.load_taskset(config.taskset)
-    if config.num_tasks is None and taskset.INFINITE:
+    taskset = vf.load_taskset(config.taskset).select(config.select)
+    if not taskset.bounded:
         raise ValueError(
             f"{type(taskset).__name__} is infinite - bound the run with -n"
         )
-    selected = taskset.shuffle() if config.shuffle else taskset
-    if config.num_tasks is not None:
-        selected = selected.head(config.num_tasks)
-    tasks = list(selected)
+    tasks = list(taskset)
     if isinstance(config.runtime, vf.SubprocessConfig) and any(
         type(t).NEEDS_CONTAINER or t.data.image for t in tasks
     ):
@@ -339,21 +439,22 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
             "taskset needs a container runtime to validate - pass --runtime.type docker (or prime)"
         )
     mode = validation_mode(config)
-    checks = "gold+setup" if mode == "all" else mode
+    checks = "gold+noop" if mode == "all" else mode
     out = output_path(config)
     selected_keys = [task.hash for task in tasks]
-    if not config.resume:
-        save_run(config, out, len(tasks))
-        rows: list[ResultRow] = []
-        counts = [1] * len(tasks)
+    if config.resume:
+        rows = load_results(out, selected_keys, mode)
     else:
-        rows, owed = load_results(out, selected_keys, mode)
-        counts = distribute(selected_keys, owed, 1)
-        write_summary(out, summarize(rows, len(tasks), mode))
+        write_config(config, out, "validate.json")
+        (out / RESULTS_FILE).write_text("")
+        rows = []
+    summary = summarize(rows, len(tasks), mode)
+    write_summary(out, summary)
+    completed = {row["task_position"] for row in rows}
     plan = [
         (position, task, key)
-        for position, (task, key, count) in enumerate(zip(tasks, selected_keys, counts))
-        if count
+        for position, (task, key) in enumerate(zip(tasks, selected_keys))
+        if position not in completed
     ]
     logger.info(
         "%s %d/%d task(s) from %s on the %s runtime (%s)",
@@ -367,64 +468,46 @@ async def run_validate(config: ValidateConfig) -> list[dict]:
     logger.info("results: %s", out)
 
     sem = asyncio.Semaphore(config.max_concurrent) if config.max_concurrent else None
-    states = [TaskProgress(idx=t.data.idx, name=t.data.name) for t in tasks]
-    for row in rows:
-        state = states[row["task_position"]]
-        state.state = row["reason"]
-
     write_lock = asyncio.Lock()
 
-    async def _one(position: int, task: Task, key: str) -> ResultRow:
-        st = states[position]
+    async def _one(position: int, task: Task, key: str) -> None:
         async with sem or contextlib.nullcontext():
-            st.start = time.time()
-            st.state = "running"
             row = await _validate_task(task, config)
         row["task_position"] = position
         row["task_key"] = key
 
+        def flush() -> None:
+            append_result(out, row)
+            rows.append(row)
+            _add_result(summary, row)
+            write_summary(out, summary)
+
         async def persist() -> None:
             async with write_lock:
-                await asyncio.to_thread(append_result, out, row)
-                rows.append(row)
-                await asyncio.to_thread(
-                    write_summary,
-                    out,
-                    summarize(rows, len(tasks), mode),
-                )
+                await asyncio.to_thread(flush)
 
         await run_shielded(persist())
-        st.end, st.state = time.time(), row["reason"]
-        if not config.rich:  # the dashboard shows this live; otherwise log each task
-            detail = f" - {row['error']}" if row["error"] else ""
-            logger.info(
-                "idx=%s valid=%s reason=%s (%.1fs)%s",
-                row["index"],
-                row["valid"],
-                row["reason"],
-                row["elapsed"],
-                detail,
-            )
-        return row
-
-    display = (
-        validate_dashboard(states, config, time.time())
-        if config.rich
-        else contextlib.nullcontext()
-    )
-    async with display:
-        if not plan:
-            logger.info("nothing to resume: all %d task(s) are terminal", len(tasks))
-            return rows
-        await asyncio.gather(
-            *(_one(position, task, key) for position, task, key in plan)
+        detail = f" - {note}" if (note := _describe(row)) else ""
+        logger.info(
+            "idx=%s valid=%s reason=%s (%s)%s",
+            row["index"],
+            row["valid"],
+            row["reason"],
+            format_time(row["elapsed"]),
+            detail,
         )
+
+    if not plan:
+        logger.info("nothing to resume: all %d task(s) are terminal", len(tasks))
+        return rows
+    await asyncio.gather(*(_one(position, task, key) for position, task, key in plan))
     rows.sort(key=lambda row: row["task_position"])
-    write_summary(out, summarize(rows, len(tasks), mode))
     return rows
 
 
 def main(argv: list[str] | None = None) -> None:
+    # The run identity: every process this run spawns inherits it.
+    os.environ.setdefault("VF_RUN_ID", uuid4().hex)
     argv = with_positional_taskset(
         list(sys.argv[1:]) if argv is None else list(argv), flag="--taskset.id"
     )
@@ -462,11 +545,7 @@ def main(argv: list[str] | None = None) -> None:
             f"run directory {out} already contains results - append --resume to re-run "
             "its missing/errored tasks, overwrite it with --clean, or pick another --run.name"
         )
-    setup_logging(
-        "DEBUG" if config.verbose else "INFO",
-        log_file=str(out / LOG_FILE),
-        console=not config.rich,
-    )
+    setup_logging("DEBUG" if config.verbose else "INFO", log_file=str(out / LOG_FILE))
     # Graceful shutdown: first Ctrl-C/SIGTERM unwinds each task's teardown `finally`
     # (containers/sandboxes); a second is swallowed so it can't orphan them mid-cleanup.
     install_interrupt()

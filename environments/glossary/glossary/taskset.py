@@ -25,9 +25,7 @@ class GlossaryTask(vf.Task[GlossaryTaskData, vf.State, GlossaryTaskConfig]):
 
     @vf.reward(weight=1.0)
     async def looked_up(self, trace: vf.Trace) -> float:
-        # The fact only reaches the answer if the model called the MCP tool.
-        last = trace.last_reply
-        return float(self.data.answer.lower() in (last or "").lower())
+        return float(self.data.answer.lower() in trace.last_reply.lower())
 
 
 class GlossaryConfig(vf.TasksetConfig):
@@ -39,7 +37,6 @@ class GlossaryTaskset(vf.Taskset[GlossaryTask, GlossaryConfig]):
         return [
             GlossaryTask(
                 GlossaryTaskData(
-                    idx=i,
                     name=entity.title(),
                     prompt=(
                         f'Use the `facts_lookup` tool to look up "{entity.title()}", then '
@@ -49,5 +46,5 @@ class GlossaryTaskset(vf.Taskset[GlossaryTask, GlossaryConfig]):
                 ),
                 self.config.task,
             )
-            for i, (entity, fact) in enumerate(FACTS.items())
+            for entity, fact in FACTS.items()
         ]

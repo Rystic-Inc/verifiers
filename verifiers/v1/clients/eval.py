@@ -7,14 +7,20 @@ import httpx
 from pydantic import ValidationError
 from pydantic_core import from_json, to_json
 
-from verifiers.v1.clients.base import DEFAULT_LIMITS, DEFAULT_TIMEOUT, join_url
+from verifiers.v1.clients.base import build_async_httpx, join_url
 from verifiers.v1.clients.client import SESSION_ID_HEADER, Client, RelayReply
-from verifiers.v1.configs.client import BaseClientConfig, resolve_api_key
+from verifiers.v1.clients.prompt_cache import maybe_add_prompt_cache_control
+from verifiers.v1.configs.client import (
+    BaseClientConfig,
+    resolve_api_key,
+    resolve_headers,
+)
+from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects import Dialect
 from verifiers.v1.errors import model_error
 from verifiers.v1.graph import PendingTurn
 from verifiers.v1.semantic import ACP_EXTENSION_HEADERS
-from verifiers.v1.types import Response, SamplingConfig
+from verifiers.v1.types import Response
 
 # These fields describe the localhost request, its original bytes, or its connection. HTTPX
 # rebuilds the provider request from JSON; endpoint configuration and provider auth apply last.
@@ -24,6 +30,8 @@ _BLOCKED_REQUEST_HEADERS = (
             # The harness uses this rollout secret to authenticate with the localhost server.
             # The dialect adds the actual provider authorization after filtering.
             "authorization",
+            "x-api-key",
+            "x-goog-api-key",
             # HTTPX recalculates these for the provider URL, JSON bytes, and supported decoders.
             "accept-encoding",
             "content-encoding",
@@ -65,10 +73,11 @@ class EvalClient(Client):
     def __init__(self, config: BaseClientConfig) -> None:
         self.base_url = config.base_url
         self.api_key = resolve_api_key(config)
+        self.cache_retention = getattr(config, "cache_retention", None)
         # Keep endpoint headers separate so they can override intercepted request headers before
         # the dialect's provider authentication is applied.
-        self.headers = dict(config.headers or {})
-        self.client = httpx.AsyncClient(timeout=DEFAULT_TIMEOUT, limits=DEFAULT_LIMITS)
+        self.headers = resolve_headers(config)
+        self.client = build_async_httpx(config)
 
     async def get_response(
         self,
@@ -79,9 +88,14 @@ class EvalClient(Client):
         turn: PendingTurn | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> Response:
+        body = maybe_add_prompt_cache_control(
+            dialect, body, self.base_url, self.cache_retention
+        )
+        model = body.get("model") or ""
+        path = dialect.resolve_upstream_path(str(model), streaming=False)
         resp = await self._request(
-            join_url(self.base_url, dialect.upstream_path),
-            body,
+            join_url(self.base_url, path),
+            dialect.prepare_upstream_body(body),
             self._headers(dialect, headers, session_id),
         )
         # A corrupted response (e.g. an HTML error page or a truncated body on a
@@ -170,11 +184,15 @@ class EvalClient(Client):
         session_id: str | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> RelayReply:
-        # Relay complete SSE events so the interception server can safely insert keepalives
-        # between them. Error responses are mapped before any event is handed back.
+        # Error responses are mapped before any event is handed back.
+        body = maybe_add_prompt_cache_control(
+            dialect, body, self.base_url, self.cache_retention
+        )
+        model = body.get("model") or ""
+        path = dialect.resolve_upstream_path(str(model), streaming=True)
         resp = await self._request(
-            join_url(self.base_url, dialect.upstream_path),
-            body,
+            join_url(self.base_url, path),
+            dialect.prepare_upstream_body(body),
             self._headers(dialect, headers, session_id),
             stream=True,
         )
@@ -209,7 +227,7 @@ class EvalClient(Client):
         # A side request (e.g. count_tokens): relay its native JSON and return the provider JSON.
         resp = await self._request(
             join_url(self.base_url, route),
-            body,
+            dialect.prepare_upstream_body(body),
             self._headers(dialect, headers, None),
         )
         return from_json(resp.content)

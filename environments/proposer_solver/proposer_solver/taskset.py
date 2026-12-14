@@ -12,9 +12,8 @@ a `solve_rate` metric.
 Seats are deliberately heterogeneous: point the proposer at a code-running harness
 in a real sandbox and keep the solvers on a cheap tool-less chat loop —
 
-    uv run eval proposer-solver -n 4 \
-      --env.proposer.harness.id codex --env.proposer.runtime.type prime \
-      --env.solver.harness.id null
+    --env.proposer.harness.id codex --env.proposer.runtime.type prime \
+    --env.solver.harness.id null
 
 Train-side, the seats flip independently per run (`--env.train_solver false`
 trains only on proposer rollouts; both default trainable, late-bound to the run's
@@ -81,7 +80,7 @@ class SolveTask(vf.Task[SolveData]):
         """trace -> Task: the proposer's JSON contract becomes the solvers' task.
         Off-contract output raises — the episode fails (retryable) instead of
         scoring solvers against garbage."""
-        reply = proposer.last_reply or ""
+        reply = proposer.last_reply
         greedy = re.search(r"\{.*\}", reply, re.DOTALL)
         chunks = [line.strip() for line in reversed(reply.splitlines())]
         if greedy is not None:
@@ -117,7 +116,7 @@ class SolveTask(vf.Task[SolveData]):
 
     @vf.reward
     async def correct(self, trace: vf.Trace) -> float:
-        numbers = re.findall(r"-?\d+", (trace.last_reply or "").replace(",", ""))
+        numbers = re.findall(r"-?\d+", trace.last_reply.replace(",", ""))
         return 1.0 if numbers and numbers[-1] == self.data.answer else 0.0
 
 
@@ -143,6 +142,8 @@ class ProposerSolverEnv(vf.Env[ProposerSolverEnvConfig]):
 
     async def run(self, task: vf.Task, agents: vf.Agents) -> None:
         proposed = await agents.proposer.run(task)
+        if proposed.is_format_violation:
+            return
         solve_task = SolveTask.from_trace(proposed)
         async with asyncio.TaskGroup() as tg:
             for _ in range(self.config.n):
@@ -165,7 +166,8 @@ class ProposerSolverEnv(vf.Env[ProposerSolverEnvConfig]):
         for trace in episode.traces:
             if trace.agent.name == "proposer":
                 trace.record_metric("solve_rate", rate)
-                trace.record_reward("learnability", 4.0 * rate * (1.0 - rate))
+                if not trace.is_format_violation:
+                    trace.record_reward("learnability", 4.0 * rate * (1.0 - rate))
 
 
 class ProposerSolverTaskset(vf.Taskset[ProposeTask, vf.TasksetConfig]):
@@ -182,12 +184,11 @@ class ProposerSolverTaskset(vf.Taskset[ProposeTask, vf.TasksetConfig]):
         return [
             ProposeTask(
                 SeedData(
-                    idx=i,
                     name=topic.replace(" ", "-"),
                     prompt=PROPOSE.format(topic=topic),
                     topic=topic,
                 ),
                 self.config.task,
             )
-            for i, topic in enumerate(self.TOPICS)
+            for topic in self.TOPICS
         ]

@@ -6,6 +6,9 @@ per rollout. The tools are read-only; grading comes from the plugged wiki-search
 (class-level prompt; reject incoherent answers).
 """
 
+from collections.abc import Iterator
+from itertools import islice
+
 from pydantic import Field
 
 import verifiers.v1 as vf
@@ -49,19 +52,16 @@ class WikiSearchTaskset(vf.Taskset[TriviaTask, WikiSearchConfig]):
     def toolsets(cls, config: WikiSearchConfig) -> list[vf.Toolset]:
         return [WikiSearchToolset(config.tools)]
 
-    def load(self) -> list[TriviaTask]:
+    def load(self) -> Iterator[TriviaTask]:
         from datasets import load_dataset
 
         rows = load_dataset(QUESTIONS_DATASET, split="train")
-        return [
-            TriviaTask(
+        for row in islice(rows, NUM_QUESTIONS):
+            yield TriviaTask(
                 TriviaTaskData(
-                    idx=i,
                     question=row["question"],
                     answer=str(row["answer"]),
                     prompt=f"{SYSTEM}\n\nQuestion: {row['question']}",
                 ),
                 self.config.task,
             )
-            for i, row in enumerate(rows.select(range(min(NUM_QUESTIONS, len(rows)))))
-        ]

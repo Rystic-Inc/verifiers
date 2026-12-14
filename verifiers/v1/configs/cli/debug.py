@@ -7,14 +7,18 @@ from pydantic import AliasChoices, Field, SerializeAsAny, model_validator
 from pydantic_config import BaseConfig
 
 from verifiers.v1.configs.cli.validate import CheckTimeoutConfig
+from verifiers.v1.configs.runtime import PrimeConfig, RuntimeConfig
+from verifiers.v1.configs.select import SelectCLIConfig
 from verifiers.v1.configs.taskset import TasksetConfig
-from verifiers.v1.runtimes import PrimeConfig, RuntimeConfig
 
 
 class DebugConfig(BaseConfig):
     uuid: str = Field(default_factory=lambda: str(uuid4()), exclude=True)
     """Auto-generated run id, used as the default output directory leaf."""
     taskset: SerializeAsAny[TasksetConfig] = TasksetConfig()
+    select: SelectCLIConfig = SelectCLIConfig()
+    """Which of the taskset's tasks to debug, under `--select.*` (`-n` sets
+    `select.limit`, `-s` sets `select.shuffle`)."""
     runtime: RuntimeConfig = PrimeConfig()
     """Where each task's setup hook and debug action run."""
     command: str | None = None
@@ -26,14 +30,6 @@ class DebugConfig(BaseConfig):
     timeout: CheckTimeoutConfig = CheckTimeoutConfig()
     """Per-task stage timeouts: `--timeout.setup` for the `setup` hook, `--timeout.total`
     for the debug command/script."""
-    num_tasks: int | None = Field(
-        None,
-        ge=1,
-        validation_alias=AliasChoices("num_tasks", "n", "num_examples", "batch_size"),
-    )
-    """How many tasks to debug (None = all)."""
-    shuffle: bool = Field(False, validation_alias=AliasChoices("shuffle", "s"))
-    """Shuffle tasks before taking the first `num_tasks`."""
     max_concurrent: int | None = Field(
         128, validation_alias=AliasChoices("max_concurrent", "c")
     )
@@ -43,7 +39,7 @@ class DebugConfig(BaseConfig):
     output_dir: Path | None = Field(
         None, validation_alias=AliasChoices("output_dir", "o")
     )
-    """Where to write `configs/debug.json` and `traces.jsonl`. None = a fresh per-run dir."""
+    """Where to write `configs/resolved/debug.json` and `traces.jsonl`. None = a fresh per-run dir."""
 
     @property
     def name(self) -> str:

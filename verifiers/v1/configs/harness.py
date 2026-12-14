@@ -4,15 +4,34 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import ConfigDict, Field, FiniteFloat
 from pydantic_config import BaseConfig
 
-from verifiers.v1.types import ID
+ID = str
+"""Plugin id: the name of an installed package exporting the plugin."""
+
+DialectName = Literal[
+    "chat_completions",
+    "responses",
+    "anthropic_messages",
+    "gemini_interactions",
+    "gemini_generate_content",
+]
+"""A model API wire format: a `Dialect.name`, and the values of the harness `dialect`
+setting."""
 
 PinnedVersion = Annotated[str, Field(pattern=r"^[A-Za-z0-9._+-]+$")]
 """A release/tag a harness pins its program install to."""
+
+
+SkillSource = Path | Annotated[dict[Literal["runtime"], str], Field(min_length=1)]
+
+
+def skill_destination(skill: SkillSource, dest: str) -> str:
+    """Runtime roots merge into `dest`; host folders keep their resolved name."""
+    return dest if isinstance(skill, dict) else f"{dest}/{skill.resolve().name}"
 
 
 class HarnessConfig(BaseConfig):
@@ -39,15 +58,25 @@ class HarnessConfig(BaseConfig):
                         f"MCP header environment variable {variable!r} is missing"
                     )
                 resolved[name][header] = value
+        for name, url in servers.items():
+            if secret := getattr(url, "mcp_secret", ""):
+                headers = resolved.setdefault(name, {})
+                for key in list(headers):
+                    if key.lower() == "authorization":
+                        del headers[key]
+                headers["Authorization"] = f"Bearer {secret}"
         return resolved
 
     tool_timeout: FiniteFloat = Field(600.0, gt=0)
     """Seconds a single MCP tool call may take; raise it for tools that boot a VM."""
     disabled_tools: list[str] | None = None
-    skills: list[Path] = Field(default_factory=list)
-    """Skill folders to upload into the program's skill discovery directory — each
-    lands at `<skills dir>/<folder name>`. Only harnesses whose program discovers
-    skills natively (`SUPPORTS_SKILLS`) accept them."""
+    dialect: DialectName | Literal["auto"] = "auto"
+    """Model API wire format the program speaks. `auto` lets the program pick, e.g. from
+    the model. Each harness narrows this to the formats it can select."""
+    skills: list[SkillSource] = Field(default_factory=list)
+    """Host skill folders or `{runtime: path}` roots of skills inside the runtime.
+    Sources are installed in order; later files override matching earlier files.
+    Only harnesses with native skill support (`SUPPORTS_SKILLS`) accept them."""
 
     @property
     def name(self) -> str:

@@ -1,34 +1,27 @@
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING
 
-from pydantic import Field
 from pydantic_config import BaseConfig
 
-from verifiers.v1.interception.base import BaseInterceptionConfig, Interception, Slot
-from verifiers.v1.interception.pool import (
-    ElasticInterceptionPool,
+from verifiers.v1.configs.interception import (
+    BaseInterceptionConfig,
     ElasticInterceptionPoolConfig,
-    StaticInterceptionPool,
+    InterceptionConfig,
+    InterceptionServerConfig,
     StaticInterceptionPoolConfig,
 )
-from verifiers.v1.interception.server import (
-    InterceptionServer,
-    InterceptionServerConfig,
+from verifiers.v1.interception.base import Interception, Slot
+from verifiers.v1.interception.pool import (
+    ElasticInterceptionPool,
+    StaticInterceptionPool,
 )
+from verifiers.v1.interception.server import InterceptionServer
 from verifiers.v1.runtimes import Runtime, runtime_is_local
 from verifiers.v1.session import RolloutSession
 
 if TYPE_CHECKING:
     from verifiers.v1.mcp import SharedToolServer
-
-# Discriminated on `type` so the CLI selects with `--interception.type server|static|elastic`.
-InterceptionConfig = Annotated[
-    InterceptionServerConfig
-    | StaticInterceptionPoolConfig
-    | ElasticInterceptionPoolConfig,
-    Field(discriminator="type"),
-]
 
 
 def requires_tunnel(
@@ -39,20 +32,22 @@ def requires_tunnel(
     """Whether the interception must be exposed via a tunnel — some consumer is off the
     host network: the harness itself, a live `shared` server in a remote runtime, or a
     tool server config placing one there (each reaches the `/state` channel from
-    its own runtime). Skipped as non-consumers: a `colocated` server (shares the
-    harness's runtime, covered by `harness_is_local`), a config-`url` server (external —
+    its own runtime). Task-format adapters share the harness's locality. Skipped as
+    non-consumers: a config-`url` server (external —
     it connects out), and an `external` shared server (outside the state machinery
     entirely). False means every consumer reaches the server at localhost."""
+    from verifiers.v1.mcp.toolset import BaseToolsetConfig
+
     if not harness_is_local:
         return True
     if any(not s.external and not s.local for s in shared):
         return True
-    for config in server_configs:
-        if getattr(config, "url", None) or config.colocated:
-            continue
-        if not runtime_is_local(config.runtime):
-            return True
-    return False
+    return any(
+        isinstance(config, BaseToolsetConfig)
+        and not config.url
+        and not runtime_is_local(config.runtime)
+        for config in server_configs
+    )
 
 
 def make_interception(
@@ -62,7 +57,7 @@ def make_interception(
     state_service_secrets: tuple[str, ...] = (),
 ) -> Interception:
     """The interception for a config, picked by type (the host-side counterpart to
-    `make_runtime`). With `requires_tunnel`, each server is exposed through its configured
+    `make_backend`). With `requires_tunnel`, each server is exposed through its configured
     tunnel; otherwise it remains on host loopback. The caller computes this requirement."""
     if isinstance(config, InterceptionServerConfig):
         return InterceptionServer(config, requires_tunnel, state_service_secrets)
@@ -82,7 +77,8 @@ async def serve_interception(
     """A slot on the shared interception when one was injected (its owner keeps the
     lifecycle), else on a per-rollout `InterceptionServer` owned — brought up and torn
     down — by the caller's context."""
-    if interception is not None:
+    # A remote runtime cannot reach a loopback-only shared interception.
+    if interception is not None and (runtime.is_local or interception.requires_tunnel):
         async with interception.acquire(session) as slot:
             yield slot
         return

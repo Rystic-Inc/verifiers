@@ -6,16 +6,16 @@ Two opt-in whole-run retry atoms sit above that: `Agent.run` reruns ITS OWN roll
 while the trace ends with a retryable error (`--env.<agent>.retries` — a flaky
 grader retries without re-burning the solver), and `run_episode_with_retry` reruns
 the entire episode (`--env.retries`) — the coarse fallback for faults no agent
-owns: the env's own hooks, cross-agent state. Both match by exception type name;
+owns: the env's own hooks, cross-agent state. Both use ordered retry rules;
 both off by default.
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 import random
-from collections.abc import Awaitable, Callable
+import re
+from collections.abc import Awaitable, Callable, Iterable
 from typing import TYPE_CHECKING
 
 from tenacity import (
@@ -27,13 +27,15 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
-from verifiers.v1.configs.retries import RetryConfig
+from verifiers.v1.configs.retries import RetryConfig, RetryRule
+from verifiers.v1.utils.format import format_time
+from verifiers.v1.utils.logging import clip, get_logger
 
 if TYPE_CHECKING:
     from verifiers.v1.episode import Episode
     from verifiers.v1.trace import Error
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def backoff(attempt: int) -> float:
@@ -56,12 +58,12 @@ def retrying(
     def _log(state: RetryCallState) -> None:
         exc = state.outcome.exception()
         logger.warning(
-            "retrying %s (retry %d/%d) after error: %s: %s",  # name too — some errors stringify empty
+            "Retrying %s (attempt %d/%d) - %s: %s",
             label or getattr(state.fn, "__name__", "call"),
-            state.attempt_number,
-            retries,
-            type(exc).__name__,
-            exc,
+            state.attempt_number + 1,
+            retries + 1,
+            type(exc).__name__,  # some errors stringify empty
+            clip(str(exc)),
         )
 
     return AsyncRetrying(
@@ -73,64 +75,79 @@ def retrying(
     )
 
 
-def _retryable(error: Error | None, retry: RetryConfig) -> bool:
-    """Whether `error` matches the retry policy: its exception type is included (and
-    not excluded)."""
-    if error is None:
-        return False
-    if error.type in retry.exclude:
-        return False
-    if retry.include:
-        return error.type in retry.include
-    return True
+class RetryState:
+    """Per-run budgets, shared across attempts but never across concurrent runs."""
 
+    def __init__(self, config: RetryConfig) -> None:
+        self.rules = [*config.rules, RetryRule(max_retries=config.max_retries)]
+        # Each retry consumes one finite budget, so their sum bounds the run.
+        self.max_retries = sum(rule.max_retries for rule in self.rules)
+        self.used = [0] * len(self.rules)
+        self.patterns = [
+            re.compile(rule.message) if rule.message is not None else None
+            for rule in self.rules
+        ]
 
-def trace_should_retry(trace, retry: RetryConfig) -> bool:
-    """Whether a finished agent rollout should be retried: any captured error on
-    its trace is retryable (all captures count, not just the most recent)."""
-    return any(_retryable(e, retry) for e in trace.errors)
+    def next_error(self, errors: Iterable[Error]) -> Error | None:
+        """Consume one retry for the first eligible error in capture order.
 
-
-def episode_should_retry(episode: Episode, retry: RetryConfig) -> bool:
-    """Whether a finished episode should be retried: any LIVE captured error —
-    episode-level, or on a trace that ended not-`ok` — is retryable. An `ok` trace's
-    errors are history its own per-agent retry already recovered from, never
-    grounds to re-run the episode. All of a failed trace's captures count, not just
-    the most recent: a retryable failure followed by a teardown error would
-    otherwise never retry. Episode-atomic — a half-played sibling context isn't
-    reproducible."""
-    return any(_retryable(e, retry) for e in episode.errors) or any(
-        _retryable(e, retry) for t in episode.traces if not t.ok for e in t.errors
-    )
+        A denied/exhausted first match shadows later rules for that error only.
+        Return the triggering error so logs identify the actual retry cause.
+        """
+        for error in errors:
+            for index, rule in enumerate(self.rules):
+                if rule.type is not None and error.type != rule.type:
+                    continue
+                if rule.status_code is not None and (
+                    error.status_code is None
+                    or not any(
+                        error.status_code == status
+                        if isinstance(status, int)
+                        else error.status_code // 100 == int(status[0])
+                        for status in rule.status_code
+                    )
+                ):
+                    continue
+                pattern = self.patterns[index]
+                if pattern is not None and pattern.search(error.message) is None:
+                    continue
+                if self.used[index] < rule.max_retries:
+                    self.used[index] += 1
+                    return error
+                break
+        return None
 
 
 async def run_episode_with_retry(
     run: Callable[[], Awaitable[Episode]],
     retry: RetryConfig,
 ) -> Episode:
-    """Run one episode (each attempt mints a fresh one), retrying while
-    it ends with a retryable error. When the final attempt fails too, the earlier
-    attempts' errors are prepended so the episode shows the full history; a final
-    good attempt returns clean."""
+    """Run one episode (each attempt builds a fresh one under the same id),
+    retrying while it ends with a retryable error. Earlier attempts' errors are
+    prepended onto the final episode so it carries the full history."""
     history: list = []
-    for attempt in range(retry.max_retries + 1):
+    state = RetryState(retry)
+    for attempt in range(state.max_retries + 1):
         final = await run()
-        if attempt == retry.max_retries or not episode_should_retry(final, retry):
+        if attempt == state.max_retries or final.ok:
             break
-        cause = final.last_error or next(
-            (t.last_error for t in final.traces if t.last_error), None
-        )
+        # Successful traces may contain recovered failures from agent retries.
+        errors = list(final.errors)
+        errors.extend(e for trace in final.traces if not trace.ok for e in trace.errors)
+        cause = state.next_error(errors)
+        if cause is None:
+            break
         history.extend(final.errors)
         for trace in final.traces:
             history.extend(trace.errors)
         delay = backoff(attempt)
         logger.warning(
-            "retrying episode %s (retry %d/%d) in %.1fs after error: %s",
-            final.id,
-            attempt + 1,
-            retry.max_retries,
-            delay,
-            cause.type if cause else "?",
+            "Retrying episode in %s (attempt %d/%d) - %s: %s",
+            format_time(delay),
+            attempt + 2,
+            state.max_retries + 1,
+            cause.type,
+            clip(cause.message),
         )
         await asyncio.sleep(delay)
     if history:

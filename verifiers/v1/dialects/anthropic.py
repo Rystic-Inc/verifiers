@@ -10,20 +10,23 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from itertools import accumulate
 
 from anthropic.types import Message as AnthropicMessage
 from anthropic.types import Usage as AnthropicUsage
 
 from verifiers.v1.configs.runtime import NetworkPolicyConfig
+from verifiers.v1.configs.sampling import SamplingConfig
 from verifiers.v1.dialects.base import (
     Dialect,
     RawRequest,
+    RequestFilter,
     StreamParser,
     append_user_notice,
-    blocked_url,
     parse_sse_event,
-    provider_allowed_domains,
+    provider_domains,
 )
+from verifiers.v1.errors import ProviderError
 from verifiers.v1.types import (
     AssistantMessage,
     ContentPart,
@@ -33,8 +36,6 @@ from verifiers.v1.types import (
     Messages,
     Request,
     Response,
-    Sampling,
-    SamplingConfig,
     SystemMessage,
     TextContentPart,
     Tool,
@@ -48,11 +49,27 @@ from verifiers.v1.types import (
 STOP_REASONS: dict[str, FinishReason] = {
     "end_turn": "stop",
     "max_tokens": "length",
+    # The response filled the model's context window: Anthropic documents it as truncated.
+    "model_context_window_exceeded": "length",
     "tool_use": "tool_calls",
     "stop_sequence": "stop",
 }
+ERROR_TYPES = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    429: "rate_limit_error",
+    502: "api_error",
+    529: "overloaded_error",
+}
+ERROR_STATUSES = {kind: status for status, kind in ERROR_TYPES.items()}
+
+
 # Claude may reorder mixed thinking block types between a response and its replay.
-THINKING = ("redacted_thinking", "thinking")
+# Native tool events share the final rank, preserving their relative order.
+THINKING_ORDER = {"redacted_thinking": 0, "thinking": 1}
 # These versioned tool families return calls to the harness; every other typed tool may execute
 # at the provider. Anchoring the pattern keeps new versions client-side without treating an
 # arbitrary dated provider tool as safe.
@@ -104,6 +121,12 @@ _SAFE_CONTENT_TYPES = (
 )
 
 
+def _error_type(status_code: int) -> str:
+    return ERROR_TYPES.get(
+        status_code, "api_error" if status_code >= 500 else "invalid_request_error"
+    )
+
+
 def parse_content(content) -> str | list[ContentPart]:
     """Anthropic user-side content (text + image blocks) -> typed content parts."""
     if isinstance(content, str):
@@ -128,81 +151,66 @@ def parse_content(content) -> str | list[ContentPart]:
     return parts
 
 
-def blocked_content_path(value, path: str, policy: NetworkPolicyConfig) -> str | None:
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            if blocked := blocked_content_path(item, f"{path}[{index}]", policy):
-                return blocked
-        return None
-    if not isinstance(value, dict):
+class AnthropicRequestFilter(RequestFilter):
+    wrappers = _CONTENT_WRAPPERS
+
+    def tool(self, tool, path: str) -> dict | None:
+        kind = tool.get("type") if isinstance(tool, dict) else None
+        if isinstance(kind, str) and _WEB_TOOL_TYPE(kind):
+            callers = tool.get("allowed_callers")
+            filter_key = "blocked_domains" if self.policy.block else "allowed_domains"
+            other_key = "allowed_domains" if self.policy.block else "blocked_domains"
+            domains = (
+                provider_domains(self.policy, tool.get(filter_key))
+                # Anthropic does not support combining allow and block filters.
+                if tool.get(other_key) in (None, [])
+                and (
+                    callers is None or isinstance(callers, list) and "direct" in callers
+                )
+                else []
+            )
+            if domains:
+                web_tool = {**tool, filter_key: domains, "allowed_callers": ["direct"]}
+                web_tool.pop(other_key, None)
+                return web_tool
+        if isinstance(tool, dict) and (
+            (isinstance(kind, str) and _CLIENT_TOOL_TYPE(kind))
+            or (kind in (None, "custom") and "input_schema" in tool)
+        ):
+            return tool
+        self.capabilities.append(f"{path}.type")
         return None
 
-    kind = value.get("type")
-    caller = value.get("caller")
-    if caller is not None and not (
-        isinstance(caller, dict) and caller.get("type") == "direct"
-    ):
-        return f"{path}.caller.type"
-    if kind in ("image", "document"):
-        source_path = f"{path}.source"
-        source = value.get("source") or {}
-        if not isinstance(source, dict):
-            return source_path
-        source_kind = source.get("type")
-        if source_kind == "content":
-            return blocked_content_path(
-                source.get("content"), f"{source_path}.content", policy
-            )
-        if source_kind == "url":
-            url = source.get("url")
-            if not isinstance(url, str) or blocked_url(url, policy):
+    def blocked_part(self, value: dict, path: str) -> str | None:
+        kind = value.get("type")
+        if kind in ("image", "document"):
+            source_path = f"{path}.source"
+            source = value.get("source") or {}
+            if not isinstance(source, dict):
+                return source_path
+            source_kind = source.get("type")
+            if source_kind == "content":
+                return self.blocked(source.get("content"), f"{source_path}.content")
+            if source_kind == "url" and self.blocked_url(source.get("url")):
                 return f"{source_path}.url"
-        if source_kind == "file":
-            return (
-                f"{source_path}.file_id"
-                if source.get("file_id")
-                else f"{source_path}.type"
-            )
-        if source_kind not in ("base64", "text", "url"):
-            return f"{source_path}.type"
+            if source_kind == "file":
+                return (
+                    f"{source_path}.file_id"
+                    if source.get("file_id")
+                    else f"{source_path}.type"
+                )
+            if source_kind not in ("base64", "text", "url"):
+                return f"{source_path}.type"
 
-    if kind in (
-        "container_upload",
-        "code_execution_output",
-        "bash_code_execution_output",
-    ) and value.get("file_id"):
-        return f"{path}.file_id"
-    if kind in _CONTENT_WRAPPERS:
-        return blocked_content_path(value.get("content"), f"{path}.content", policy)
-    return None if kind in _SAFE_CONTENT_TYPES else f"{path}.type"
-
-
-def mediate_content(value, path: str, policy: NetworkPolicyConfig):
-    if not isinstance(value, list):
-        blocked = blocked_content_path(value, path, policy)
-        return ("", [blocked]) if blocked else (value, [])
-
-    mediated = []
-    capabilities = []
-    for index, block in enumerate(value):
-        item_path = f"{path}[{index}]"
-        if isinstance(block, dict) and block.get("type") in _CONTENT_WRAPPERS:
-            if blocked := blocked_content_path(
-                {**block, "content": []}, item_path, policy
-            ):
-                capabilities.append(blocked)
-                continue
-            content, removed = mediate_content(
-                block.get("content"), f"{item_path}.content", policy
-            )
-            if removed:
-                block["content"] = content or ""
-                capabilities.extend(removed)
-        elif blocked := blocked_content_path(block, item_path, policy):
-            capabilities.append(blocked)
-            continue
-        mediated.append(block)
-    return mediated, capabilities
+        if kind in (
+            "container_upload",
+            "code_execution_output",
+            "bash_code_execution_output",
+        ) and value.get("file_id"):
+            return f"{path}.file_id"
+        if kind in self.wrappers:
+            return self.blocked(value.get("content"), f"{path}.content")
+        return None if kind in _SAFE_CONTENT_TYPES else f"{path}.type"
 
 
 def content_to_wire(content) -> str | list[dict]:
@@ -236,6 +244,10 @@ def content_to_wire(content) -> str | list[dict]:
     return blocks
 
 
+def _text_block_offsets(blocks: list[str]) -> list[int] | None:
+    return list(accumulate(map(len, blocks[:-1]))) or None
+
+
 def parse_messages(body: dict) -> Messages:
     """The request's top-level `system` + `messages` -> typed messages. Assistant turns fold
     their blocks into one message (thinking -> reasoning, tool_use -> tool calls); a user turn's
@@ -251,9 +263,11 @@ def parse_messages(body: dict) -> Messages:
                 if isinstance(content, str)
                 else content or []
             )
-            state = [block for block in blocks if block["type"] in THINKING]
-            state.sort(key=lambda block: THINKING.index(block["type"]))
-            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+            state = [
+                block for block in blocks if block["type"] not in ("text", "tool_use")
+            ]
+            state.sort(key=lambda block: THINKING_ORDER.get(block["type"], 2))
+            text = [b.get("text", "") for b in blocks if b.get("type") == "text"]
             reasoning = "".join(
                 b.get("thinking", "") for b in blocks if b.get("type") == "thinking"
             )
@@ -261,6 +275,7 @@ def parse_messages(body: dict) -> Messages:
                 ToolCall(
                     id=b.get("id", ""),
                     name=b.get("name", ""),
+                    namespace=b.get("toolset_name"),
                     arguments=json.dumps(b.get("input") or {}),
                 )
                 for b in blocks
@@ -268,7 +283,8 @@ def parse_messages(body: dict) -> Messages:
             ]
             prompt.append(
                 AssistantMessage(
-                    content=text or None,
+                    content="".join(text) or None,
+                    text_block_offsets=_text_block_offsets(text),
                     reasoning_content=reasoning or None,
                     tool_calls=calls or None,
                     provider_state=state or None,
@@ -303,8 +319,9 @@ def response_from_wire(message: AnthropicMessage) -> Response:
     reasoning: list[str] = []
     calls: list[ToolCall] = []
     for block in message.content:
-        if block.type in THINKING:
-            state.append(block.model_dump())
+        if block.type not in ("text", "tool_use"):
+            # SDK-inserted defaults are absent when the native response is replayed.
+            state.append(block.model_dump(exclude_unset=True))
         if block.type == "text":
             content.append(block.text)
         elif block.type == "thinking":
@@ -314,10 +331,11 @@ def response_from_wire(message: AnthropicMessage) -> Response:
                 ToolCall(
                     id=block.id,
                     name=block.name,
+                    namespace=block.toolset_name,
                     arguments=json.dumps(block.input or {}),
                 )
             )
-    state.sort(key=lambda block: THINKING.index(block["type"]))
+    state.sort(key=lambda block: THINKING_ORDER.get(block["type"], 2))
     finish = STOP_REASONS.get(message.stop_reason or "")
     provider_usage = message.usage
     output_details = provider_usage.model_dump().get("output_tokens_details")
@@ -341,6 +359,7 @@ def response_from_wire(message: AnthropicMessage) -> Response:
         model=message.model,
         message=AssistantMessage(
             content="".join(content) or None,
+            text_block_offsets=_text_block_offsets(content),
             reasoning_content="".join(reasoning) or None,
             tool_calls=calls or None,
             provider_state=state or None,
@@ -365,6 +384,11 @@ class AnthropicStreamParser(StreamParser):
         if event is None:
             return
         kind = event.get("type")
+        if kind == "error":
+            # HTTP 200 streams can fail in-band; preserve the provider's cause and IDs.
+            detail = event.get("error") or {}
+            status = ERROR_STATUSES.get(detail.get("type"), 502)
+            raise ProviderError(json.dumps(event), status_code=status)
         if kind == "message_start":
             self.message = event.get("message") or {}
         elif kind == "content_block_start":
@@ -428,6 +452,7 @@ class ModdedAnthropicMessage(AnthropicMessage):
 
 
 class AnthropicDialect(Dialect[AnthropicMessage]):
+    name = "anthropic_messages"
     sampling_fields = frozenset(
         {
             "temperature",
@@ -441,8 +466,8 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
             "output_config",
         }
     )
-    routes = ("/v1/messages",)
-    aux_routes = ("/v1/messages/count_tokens",)
+    routes = ("/v1/messages", "/v1/v1/messages")
+    aux_routes = ("/v1/messages/count_tokens", "/v1/v1/messages/count_tokens")
     upstream_path = "/v1/messages"
     response_type = ModdedAnthropicMessage
 
@@ -450,73 +475,29 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
         self, body: RawRequest, policy: NetworkPolicyConfig
     ) -> tuple[RawRequest, list[str]]:
         mediated = body
-        capabilities: list[str] = []
+        request_filter = AnthropicRequestFilter(policy)
+        capabilities = request_filter.capabilities
 
         for key in ("container", "mcp_servers"):
             if mediated.pop(key, None):
                 capabilities.append(key)
 
-        system, removed = mediate_content(mediated.get("system"), "system", policy)
-        capabilities.extend(removed)
-        if removed:
-            if system:
-                mediated["system"] = system
-            else:
-                mediated.pop("system")
+        if (
+            request_filter.content(mediated, "system", "system")
+            and not mediated["system"]
+        ):
+            mediated.pop("system")
 
         for message_index, message in enumerate(mediated.get("messages") or []):
             if not isinstance(message, dict):
                 continue
-            content, removed = mediate_content(
-                message.get("content"),
+            request_filter.content(
+                message,
+                "content",
                 f"messages[{message_index}].content",
-                policy,
             )
-            capabilities.extend(removed)
-            if removed:
-                message["content"] = content or ""
 
-        raw_tools = mediated.get("tools")
-        tool_items = raw_tools if isinstance(raw_tools, list) else []
-        if raw_tools is not None and not isinstance(raw_tools, list):
-            capabilities.append("tools")
-        tools = []
-        for index, tool in enumerate(tool_items):
-            kind = tool.get("type") if isinstance(tool, dict) else None
-            if (
-                isinstance(tool, dict)
-                and isinstance(kind, str)
-                and _WEB_TOOL_TYPE(kind)
-            ):
-                callers = tool.get("allowed_callers")
-                domains = (
-                    provider_allowed_domains(policy, tool.get("allowed_domains"))
-                    if tool.get("blocked_domains") in (None, [])
-                    and (
-                        callers is None
-                        or isinstance(callers, list)
-                        and "direct" in callers
-                    )
-                    else []
-                )
-                if domains:
-                    web_tool = {
-                        **tool,
-                        "allowed_domains": domains,
-                        "allowed_callers": ["direct"],
-                    }
-                    web_tool.pop("blocked_domains", None)
-                    tools.append(web_tool)
-                    continue
-                capabilities.append(f"tools[{index}].type")
-                continue
-            if isinstance(tool, dict) and (
-                (isinstance(kind, str) and _CLIENT_TOOL_TYPE(kind))
-                or (kind in (None, "custom") and "input_schema" in tool)
-            ):
-                tools.append(tool)
-                continue
-            capabilities.append(f"tools[{index}].type")
+        tools = request_filter.tools(mediated.get("tools"))
         if "tools" in mediated:
             mediated["tools"] = tools
 
@@ -539,7 +520,11 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
             )
             mediated.pop("tool_choice", None)
 
-        append_user_notice(mediated.setdefault("messages", []))
+        if capabilities:
+            append_user_notice(
+                mediated.setdefault("messages", []),
+                blocked_urls=request_filter.blocked_urls,
+            )
         return mediated, capabilities
 
     def is_terminal_event(self, chunk: bytes) -> bool:
@@ -555,21 +540,42 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
         # The SDK sends the key as `x-api-key`; an ANTHROPIC_AUTH_TOKEN arrives as Bearer.
         return headers.get("x-api-key") or super().secret(headers)
 
-    def error_body(self, message: str) -> dict:
+    def error_body(self, message: str, *, status_code: int = 400) -> dict:
         return {
             "type": "error",
-            "error": {"type": "invalid_request_error", "message": message},
+            "error": {"type": _error_type(status_code), "message": message},
         }
 
+    def stream_keepalive(self, first: bool) -> bytes:
+        # Anthropic's own keepalive; its SDKs skip it anywhere in the stream.
+        return b'event: ping\ndata: {"type": "ping"}\n\n'
+
+    def stream_error(self, error: dict, *, status_code: int | None = None) -> bytes:
+        # Once HTTP 200 is committed, clients classify retries from the SSE error type.
+        if status_code is not None:
+            kind = _error_type(status_code)
+            error = {**error, "error": {**error.get("error", {}), "type": kind}}
+        # The Anthropic SDKs raise only on a named `error` event.
+        return b"event: error\ndata: " + json.dumps(error).encode() + b"\n\n"
+
     def parse_request(self, body: RawRequest) -> Request:
+        native_tools = body.get("tools") or []
+        if not isinstance(native_tools, list) or any(
+            not isinstance(tool, dict) for tool in native_tools
+        ):
+            raise ValueError("tools must be an array of objects")
         tools = [
-            Tool(
-                name=t["name"],
-                description=t.get("description", ""),
-                parameters=t.get("input_schema", {}),
+            Tool.model_validate(
+                {k: v for k, v in t.items() if k != "input_schema"}
+                | {
+                    "name": t.get("name") or t.get("mcp_server_name") or t.get("type"),
+                    "type": "function"
+                    if t.get("type") in (None, "custom")
+                    else t["type"],
+                    "parameters": t.get("input_schema") or {},
+                }
             )
-            for t in body.get("tools") or []
-            if "input_schema" in t  # skip server tools (web_search etc.)
+            for t in native_tools
         ] or None
         return Request(messages=parse_messages(body), tools=tools)
 
@@ -672,7 +678,7 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
     def stream_parser(self) -> StreamParser:
         return AnthropicStreamParser(self.validate_response)
 
-    def parse_sampling(self, body: RawRequest) -> Sampling:
+    def parse_sampling(self, body: RawRequest) -> SamplingConfig:
         settings = {k: v for k, v in body.items() if k in self.sampling_fields}
         # Lift `output_config.effort` (where `apply_overrides` puts the eval's
         # reasoning effort) onto the typed knob; keep any other output-config keys.
@@ -684,15 +690,20 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
                 settings["output_config"] = config
             else:
                 settings.pop("output_config")
-        return Sampling.model_validate(settings)
+        return SamplingConfig.model_validate(settings)
 
     def apply_overrides(
-        self, body: RawRequest, model: str, sampling: SamplingConfig
+        self,
+        body: RawRequest,
+        model: str,
+        sampling: SamplingConfig,
+        *,
+        authoritative: bool = True,
     ) -> RawRequest:
-        # Preserve native fields except the eval's model + sampling. `temperature`/`top_p` are
-        # authoritative (always dropped, the eval's applied if set); `max_tokens` is required by
-        # the API, so the program's is kept unless the eval sets one.
-        s = sampling.wire_args()
+        # Preserve native fields except `model` + `sampling`. When `authoritative`,
+        # `temperature`/`top_p` are dropped unless set in `sampling`; `max_tokens` is
+        # required by the API, so the caller's is kept unless `sampling` sets one.
+        s = sampling.model_dump(exclude_none=True)
         reasoning_effort = s.pop("reasoning_effort", None)
         sampling_output_config = s.pop("output_config", None)
         overrides: dict = {**s, "model": model}
@@ -703,9 +714,8 @@ class AnthropicDialect(Dialect[AnthropicMessage]):
             }
             if reasoning_effort is not None:
                 overrides["output_config"]["effort"] = reasoning_effort
+        drop = ("temperature", "top_p") if authoritative else ()
         steered = {
-            k: v
-            for k, v in body.items()
-            if k not in ("temperature", "top_p") and k not in overrides
+            k: v for k, v in body.items() if k not in drop and k not in overrides
         }
         return {**steered, **overrides}
