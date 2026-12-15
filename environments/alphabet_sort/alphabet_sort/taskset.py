@@ -28,6 +28,8 @@ from datasets import load_dataset
 import verifiers.v1 as vf
 
 DATASET = "kalomaze/alphabetic-arxiv-authors-it1"
+# Pinned commit, so a change to the dataset repo cannot change what loads.
+DATASET_REVISION = "0e40e1b9757a0ade897150fea26e9ca2205fb384"
 SEED = 1337420
 
 
@@ -120,7 +122,7 @@ class AlphabetSortTaskset(vf.Taskset[AlphabetSortTask, AlphabetSortConfig]):
             "need 1 <= min_names_per_turn <= max_names_per_turn"
         )
         rng = random.Random(SEED)
-        entries = load_dataset(DATASET, split=c.split)
+        entries = load_dataset(DATASET, split=c.split, revision=DATASET_REVISION)
         idx = 0
         # Cycle the source name lists forever; the rng advances across passes, so every
         # pass draws fresh turn splits and the episode stream never repeats.

@@ -21,6 +21,8 @@ SYSTEM = (
 # The question bank and count are fixed properties of this env, not eval-time
 # knobs (the searchable corpus is built in `WikiSearchToolset.setup`).
 QUESTIONS_DATASET = "willcb/wiki-trivia-questions-v4"
+# Pinned commit, so a change to the dataset repo cannot change what loads.
+QUESTIONS_REVISION = "e89661d423c07ca26cf67d5eb311e016b7d26cd3"
 NUM_QUESTIONS = 20
 
 
@@ -52,7 +54,9 @@ class WikiSearchTaskset(vf.Taskset[TriviaTask, WikiSearchConfig]):
     def load(self) -> list[TriviaTask]:
         from datasets import load_dataset
 
-        rows = load_dataset(QUESTIONS_DATASET, split="train")
+        rows = load_dataset(
+            QUESTIONS_DATASET, split="train", revision=QUESTIONS_REVISION
+        )
         return [
             TriviaTask(
                 TriviaTaskData(

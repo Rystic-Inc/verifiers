@@ -39,13 +39,19 @@ class ReverseTextTask(vf.Task[ReverseTextData]):
 class ReverseTextConfig(vf.TasksetConfig):
     dataset_name: str = "PrimeIntellect/Reverse-Text-RL"
     dataset_split: str = "train"
+    dataset_revision: str = "eacc9a0d76d9fd22e40008ab9d546008bdd7e432"
+    """Dataset commit to load; set it with dataset_name, since it pins that repo."""
 
 
 class ReverseTextTaskset(vf.Taskset[ReverseTextTask, ReverseTextConfig]):
     def load(self) -> list[ReverseTextTask]:
         from datasets import load_dataset
 
-        rows = load_dataset(self.config.dataset_name, split=self.config.dataset_split)
+        rows = load_dataset(
+            self.config.dataset_name,
+            split=self.config.dataset_split,
+            revision=self.config.dataset_revision,
+        )
         return [
             ReverseTextTask(
                 ReverseTextData(

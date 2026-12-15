@@ -13,6 +13,9 @@ from typing import Literal
 
 import verifiers.v1 as vf
 
+# Pinned commit of openai/gsm8k, so a change to the dataset repo cannot change what loads.
+GSM8K_REVISION = "740312add88f781978c0658806c59bc2815b9866"
+
 SYSTEM = (
     "Solve the grade-school math problem. Reason step by step, then give the final "
     "answer as a single number on the last line, prefixed with '#### ' (e.g. '#### 42')."
@@ -64,7 +67,9 @@ class GSM8KTaskset(vf.Taskset[GSM8KTask, GSM8KConfig]):
     def load(self) -> list[GSM8KTask]:
         from datasets import load_dataset
 
-        rows = load_dataset("openai/gsm8k", "main", split=self.config.split)
+        rows = load_dataset(
+            "openai/gsm8k", "main", split=self.config.split, revision=GSM8K_REVISION
+        )
         return [
             GSM8KTask(
                 GSM8KData(
