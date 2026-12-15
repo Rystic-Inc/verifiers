@@ -42,6 +42,8 @@ class LeanDatasetConfig(BaseConfig):
     """HuggingFace dataset id (required; each per-dataset package sets it)."""
     split: str = "train"
     subset: str | None = None
+    revision: str | None = None
+    """Dataset commit to load (pin it beside ``name``); None loads the default branch."""
     statement_column: str = "formal_statement"
     header_column: str | None = None
     imports_column: str | None = None
@@ -158,6 +160,7 @@ class LeanTaskset(Taskset[LeanTask, LeanConfig]):
             ds.name,
             ds.subset,
             split=ds.split,
+            revision=ds.revision,
             num_proc=8,
         )
 

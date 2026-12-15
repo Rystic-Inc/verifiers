@@ -1,6 +1,8 @@
 import verifiers.v1 as vf
 
 DATASET = "willcb/rare-wiki-pages"
+# Pinned commit, so a change to the dataset repo cannot change what loads.
+DATASET_REVISION = "12f1fb49a52f33a8e963d511b0fdf455480d8aa4"
 
 
 class WikiSearchToolset(vf.Toolset[vf.SharedToolsetConfig]):
@@ -19,7 +21,7 @@ class WikiSearchToolset(vf.Toolset[vf.SharedToolsetConfig]):
         import chromadb
         from datasets import load_dataset
 
-        rows = load_dataset(DATASET, split="train")
+        rows = load_dataset(DATASET, split="train", revision=DATASET_REVISION)
         self.pages = {
             r["id"]: {"title": r["title"], "content": r["content"]} for r in rows
         }
